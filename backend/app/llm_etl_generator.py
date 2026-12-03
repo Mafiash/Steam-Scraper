@@ -102,16 +102,23 @@ Rules:
 - fact_game has a UNIQUE constraint on (game_sk, date_sk, platform_sk), and all three are
   NOT NULL. Use INSERT OR REPLACE INTO fact_game (not plain INSERT) so re-running the same
   file on the same day updates that snapshot instead of accumulating duplicate rows.
-- date_sk is the snapshot/import date (today), NOT the game's release date: look up the
-  single existing dim_date row for today once (date_sk = int(YYYYMMDD)) and use it for every
-  fact row. Do not insert new dim_date rows. The release date belongs in
+- dim_platform and dim_date are READ-ONLY reference tables. The backend has already filled
+  them with every possible value - dim_platform with all 8 Windows/Mac/Linux combinations,
+  dim_date with every day from 2015 to 2030 - so every lookup succeeds, even on the very
+  first import into an empty warehouse. NEVER insert, update or delete rows in them: the run
+  is rejected and rolled back if you do.
+- date_sk is the snapshot/import date (today), NOT the game's release date: date_sk =
+  int(today as YYYYMMDD), the same for every fact row. The release date belongs in
   dim_game.release_date only.
+- platform_sk: read dim_platform once into a dict keyed by (supports_windows, supports_mac,
+  supports_linux) as 0/1 ints, e.g.
+  {(w, m, l): sk for sk, w, m, l in conn.execute("SELECT platform_sk, supports_windows,
+  supports_mac, supports_linux FROM dim_platform")}, and look each game up by its three
+  flags converted to 0/1.
 - dim_game.release_date must be an ISO 'YYYY-MM-DD' string (e.g. 'Aug 1, 2023' ->
   '2023-08-01'), whatever format the source uses - parse it, e.g. with
   pd.to_datetime(..., format='mixed', errors='coerce').dt.strftime('%Y-%m-%d'). Never
   store the source's display text as-is.
-- For dim_platform, look up the existing platform_sk matching the game's OS support flags
-  rather than inserting new rows.
 - Do NOT call conn.commit() or conn.close() — the caller manages the transaction.
 - A cell's value may itself be a list/array or dict, not just a scalar (e.g. a JSON
   source's "genres" column holds actual Python lists, not strings to parse). NEVER

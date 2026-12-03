@@ -91,6 +91,37 @@ class _ChildExecutionError(RuntimeError):
     Callers should use str(exc) directly rather than re-formatting this one."""
 
 
+class ReferenceTableModifiedError(RuntimeError):
+    """Generated code changed dim_platform or dim_date - tables the backend fills with
+    every possible value and ETL code must only read. Raised before commit, so the
+    attempt is rolled back and the message goes to the LLM for its next attempt."""
+
+
+def _reference_snapshot(conn: sqlite3.Connection) -> tuple:
+    return (
+        conn.execute(
+            "SELECT platform_sk, supports_windows, supports_mac, supports_linux, platform_combo "
+            "FROM dim_platform ORDER BY platform_sk"
+        ).fetchall(),
+        conn.execute("SELECT COUNT(*), MIN(date_sk), MAX(date_sk), TOTAL(date_sk) FROM dim_date").fetchone(),
+    )
+
+
+def _check_reference_tables_unchanged(conn: sqlite3.Connection, before: tuple) -> None:
+    changed = [
+        name for name, was, now in zip(("dim_platform", "dim_date"), before, _reference_snapshot(conn))
+        if was != now
+    ]
+    if changed:
+        raise ReferenceTableModifiedError(
+            f"The generated code modified {' and '.join(changed)}. These are reference tables the "
+            "backend has already filled with every possible value (all 8 Windows/Mac/Linux "
+            "combinations; every day 2015-2030) - ETL code must only READ them: look up platform_sk "
+            "by (supports_windows, supports_mac, supports_linux) as 0/1 and date_sk for today. Never "
+            "INSERT, UPDATE or DELETE rows in them. Everything this attempt wrote was rolled back."
+        )
+
+
 def _child_entry(code: str, df: pd.DataFrame, result_queue: "mp.Queue") -> None:
     """Runs entirely inside the spawned child process: opens its OWN connection to
     the warehouse (imported locally - this only ever runs in the child, and importing
@@ -103,11 +134,13 @@ def _child_entry(code: str, df: pd.DataFrame, result_queue: "mp.Queue") -> None:
 
     conn = db.get_connection()
     try:
+        reference_before = _reference_snapshot(conn)
         sandbox = _build_sandbox_globals(df, conn)
         exec(code, sandbox)
         if "run_etl" not in sandbox:
             raise RuntimeError("Generated code must define a run_etl(df, conn) function")
         result = sandbox["run_etl"](df, conn)
+        _check_reference_tables_unchanged(conn, reference_before)
         conn.commit()
         result_queue.put(("success", result))
     except Exception as exc:

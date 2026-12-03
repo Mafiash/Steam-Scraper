@@ -26,6 +26,15 @@ DDL_STATEMENTS = [
         platform_combo VARCHAR(50)
     )
     """,
+    # dim_platform holds every Windows/Mac/Linux combination (8 rows), filled by the
+    # backend at startup - ETL code only looks rows up. Without this, generated code
+    # that "inserted" platforms (INSERT OR IGNORE ignores nothing with no unique key)
+    # created a second copy of each, and fact rows pointing at the copy duplicated
+    # every game past UNIQUE(game_sk, date_sk, platform_sk).
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_dim_platform_flags
+        ON dim_platform (supports_windows, supports_mac, supports_linux)
+    """,
     """
     CREATE TABLE IF NOT EXISTS dim_game (
         game_sk INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -110,6 +119,7 @@ SCHEMA_INFO: list[dict] = [
             {"name": "supports_mac", "type": "BOOLEAN", "key": ""},
             {"name": "supports_linux", "type": "BOOLEAN", "key": ""},
             {"name": "platform_combo", "type": "VARCHAR(50)", "key": ""},
+            {"name": "", "type": "", "key": "UNIQUE (supports_windows, supports_mac, supports_linux)"},
         ],
     },
     {
@@ -255,6 +265,7 @@ def init_db() -> None:
     try:
         with conn:
             _migrate_fact_game_constraints(conn)
+            _merge_duplicate_platforms(conn)
             for statement in DDL_STATEMENTS:
                 conn.execute(statement)
             _seed_dim_platform(conn)
@@ -263,26 +274,80 @@ def init_db() -> None:
         conn.close()
 
 
+def _platform_label(windows: int, mac: int, linux: int) -> str:
+    return "+".join(
+        name for name, flag in (("Windows", windows), ("Mac", mac), ("Linux", linux)) if flag
+    ) or "None"
+
+
 def _seed_dim_platform(conn: sqlite3.Connection) -> None:
-    if conn.execute("SELECT COUNT(*) FROM dim_platform").fetchone()[0] > 0:
-        return
-    combos = []
-    for windows in (0, 1):
-        for mac in (0, 1):
-            for linux in (0, 1):
-                label = "+".join(
-                    name
-                    for name, flag in (("Windows", windows), ("Mac", mac), ("Linux", linux))
-                    if flag
-                ) or "None"
-                combos.append((windows, mac, linux, label))
+    """Makes sure all 8 Windows/Mac/Linux combinations exist. Runs on every startup;
+    the unique index makes it a no-op for combinations already there."""
+    combos = [
+        (windows, mac, linux, _platform_label(windows, mac, linux))
+        for windows in (0, 1) for mac in (0, 1) for linux in (0, 1)
+    ]
     conn.executemany(
         """
-        INSERT INTO dim_platform (supports_windows, supports_mac, supports_linux, platform_combo)
+        INSERT OR IGNORE INTO dim_platform (supports_windows, supports_mac, supports_linux, platform_combo)
         VALUES (?, ?, ?, ?)
         """,
         combos,
     )
+
+
+def _merge_duplicate_platforms(conn: sqlite3.Connection) -> None:
+    """Repairs a warehouse where ETL code added its own copies of dim_platform rows
+    (before the unique index existed). Each copy is merged into the original - the
+    lowest platform_sk with the same flags, i.e. the seeded row: its fact rows are
+    moved to the original, and where that leaves a game with two rows for the same
+    day, the newer one wins (the same "later snapshot wins" rule INSERT OR REPLACE
+    applies on re-import). Labels are reset to the canonical "Windows+Mac" form."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dim_platform'"
+    ).fetchone()
+    if not exists:
+        return  # fresh database - the DDL creates it with the unique index
+
+    copies = conn.execute("""
+        SELECT p.platform_sk, original.platform_sk
+        FROM dim_platform p
+        JOIN (SELECT supports_windows AS w, supports_mac AS m, supports_linux AS l,
+                     MIN(platform_sk) AS platform_sk
+              FROM dim_platform GROUP BY 1, 2, 3) original
+          ON original.w = p.supports_windows AND original.m = p.supports_mac
+         AND original.l = p.supports_linux
+        WHERE p.platform_sk <> original.platform_sk
+    """).fetchall()
+
+    facts_before = conn.execute("SELECT COUNT(*) FROM fact_game").fetchone()[0] if copies else 0
+    for copy_sk, original_sk in copies:
+        conn.execute("""
+            DELETE FROM fact_game WHERE fact_sk IN (
+                SELECT MIN(a.fact_sk, b.fact_sk)
+                FROM fact_game a
+                JOIN fact_game b ON b.game_sk = a.game_sk AND b.date_sk = a.date_sk
+                WHERE a.platform_sk = ? AND b.platform_sk = ?
+            )
+        """, (original_sk, copy_sk))
+        conn.execute("UPDATE fact_game SET platform_sk = ? WHERE platform_sk = ?", (original_sk, copy_sk))
+        conn.execute("DELETE FROM dim_platform WHERE platform_sk = ?", (copy_sk,))
+
+    for platform_sk, windows, mac, linux, label in conn.execute(
+        "SELECT platform_sk, supports_windows, supports_mac, supports_linux, platform_combo FROM dim_platform"
+    ).fetchall():
+        if windows in (0, 1) and mac in (0, 1) and linux in (0, 1):
+            canonical = _platform_label(windows, mac, linux)
+            if label != canonical:
+                conn.execute("UPDATE dim_platform SET platform_combo = ? WHERE platform_sk = ?",
+                             (canonical, platform_sk))
+
+    if copies:
+        facts_after = conn.execute("SELECT COUNT(*) FROM fact_game").fetchone()[0]
+        logger.info(
+            "Merged %d duplicate dim_platform row(s); fact_game %d -> %d rows (%d duplicates removed)",
+            len(copies), facts_before, facts_after, facts_before - facts_after,
+        )
 
 
 def clear_data() -> None:

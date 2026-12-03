@@ -346,3 +346,55 @@ def test_normalize_release_dates_rewrites_display_text_to_iso(conn):
     assert result == {"normalized": 2, "unparseable": 1}
     stored = dict(conn.execute("SELECT app_id, release_date FROM dim_game").fetchall())
     assert stored == {"a": "2019-05-06", "b": "2016-07-29", "c": "2020-01-02", "d": "Coming soon", "e": None}
+
+
+def test_dim_platform_has_exactly_the_8_combinations_and_refuses_copies(conn):
+    assert conn.execute("SELECT COUNT(*) FROM dim_platform").fetchone()[0] == 8
+    # What a generated script did: "insert" a combination that already exists.
+    conn.execute(
+        "INSERT OR IGNORE INTO dim_platform (supports_windows, supports_mac, supports_linux, platform_combo) "
+        "VALUES (1, 0, 1, 'Windows, Linux')"
+    )
+    assert conn.execute("SELECT COUNT(*) FROM dim_platform").fetchone()[0] == 8
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+        conn.execute(
+            "INSERT INTO dim_platform (supports_windows, supports_mac, supports_linux, platform_combo) "
+            "VALUES (1, 0, 1, 'Windows, Linux')"
+        )
+
+
+def test_startup_repairs_copied_platforms_and_the_doubled_facts(conn):
+    # Recreate the broken state: no unique rule, a second copy of every platform with
+    # comma labels, and each game stored twice on the same day - once per copy.
+    conn.execute("DROP INDEX ux_dim_platform_flags")
+    for windows in (0, 1):
+        for mac in (0, 1):
+            for linux in (0, 1):
+                conn.execute(
+                    "INSERT INTO dim_platform (supports_windows, supports_mac, supports_linux, platform_combo) "
+                    "VALUES (?, ?, ?, 'copy')", (windows, mac, linux),
+                )
+    original = conn.execute("SELECT platform_sk FROM dim_platform WHERE platform_combo = 'Windows+Linux'").fetchone()[0]
+    copy = conn.execute(
+        "SELECT platform_sk FROM dim_platform WHERE platform_combo = 'copy' "
+        "AND supports_windows = 1 AND supports_mac = 0 AND supports_linux = 1"
+    ).fetchone()[0]
+    both = _insert_complete_game(conn, "doubled")            # fact on platform 1, replaced below
+    conn.execute("UPDATE fact_game SET platform_sk = ?, price_usd = 9.99 WHERE game_sk = ?", (original, both))
+    conn.execute(  # newer row for the same game and day, on the copy
+        "INSERT INTO fact_game (game_sk, date_sk, platform_sk, price_usd) VALUES (?, 20200315, ?, 4.99)",
+        (both, copy),
+    )
+    only_copy = _insert_complete_game(conn, "only-on-copy")
+    conn.execute("UPDATE fact_game SET platform_sk = ? WHERE game_sk = ?", (copy, only_copy))
+    conn.commit()
+    assert conn.execute("SELECT COUNT(*) FROM fact_game").fetchone()[0] == 3
+
+    db.init_db()  # what every app start runs
+
+    assert conn.execute("SELECT COUNT(*) FROM dim_platform").fetchone()[0] == 8
+    assert conn.execute("SELECT COUNT(*) FROM dim_platform WHERE platform_combo = 'copy'").fetchone()[0] == 0
+    rows = conn.execute("SELECT game_sk, platform_sk, price_usd FROM fact_game ORDER BY game_sk").fetchall()
+    assert rows == [(both, original, 4.99), (only_copy, original, 9.99)]  # newer row kept, all on the original
+    conn.execute("INSERT OR IGNORE INTO dim_platform (supports_windows, supports_mac, supports_linux) VALUES (1, 0, 1)")
+    assert conn.execute("SELECT COUNT(*) FROM dim_platform").fetchone()[0] == 8  # the rule is back
