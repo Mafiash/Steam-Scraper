@@ -190,6 +190,9 @@ export interface GeminiUsage {
   count: number;
   budget: number;
   remaining: number;
+  chat_count?: number;
+  chat_budget?: number;
+  chat_remaining?: number;
 }
 
 export function getGeminiUsage(): Promise<GeminiUsage> {
@@ -234,4 +237,48 @@ export function setApiKey(apiKey: string): Promise<ApiKeyStatus> {
 
 export function clearApiKey(): Promise<ApiKeyStatus> {
   return fetch(`${API_BASE}/settings/api-key`, { method: "DELETE" }).then(handle<ApiKeyStatus>);
+}
+
+export type ChatRole = "user" | "assistant";
+
+export interface ChatMessage {
+  role: ChatRole;
+  content: string;
+}
+
+/** One tool the assistant ran while answering - shown under its reply. */
+export interface ChatStep {
+  tool: string;
+  label: string;
+  args: Record<string, unknown>;
+  sql: string | null;
+  columns: string[];
+  rows: (string | number | boolean | null)[][];
+  row_count: number;
+  error: string | null;
+  elapsed_ms: number;
+}
+
+export interface ChatResponse {
+  reply: string;
+  steps: ChatStep[];
+  model: string;
+}
+
+export interface ChatStatus {
+  ready: boolean;
+  games: number;
+  model: string;
+}
+
+export function sendChat(messages: ChatMessage[]): Promise<ChatResponse> {
+  return fetch(`${API_BASE}/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages }),
+  }).then(handle<ChatResponse>);
+}
+
+export function getChatStatus(): Promise<ChatStatus> {
+  return fetch(`${API_BASE}/chat/status`).then(handle<ChatStatus>);
 }

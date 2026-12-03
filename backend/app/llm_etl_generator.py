@@ -14,6 +14,12 @@ from . import api_key_store, quota_guard
 logger = logging.getLogger("steam_etl.llm_etl_generator")
 
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+# Optional second model to switch to when MODEL_NAME stays overloaded (503) through
+# every retry below. Empty = no fallback, fail with ModelUnavailableError instead.
+FALLBACK_MODEL_NAME = os.getenv("GEMINI_FALLBACK_MODEL", "").strip() or None
+
+# Waits between retries of the same request when Gemini answers 503 "high demand".
+OVERLOAD_RETRY_DELAYS_SECONDS = (5, 15, 30)
 
 # The execution side (etl_runner._execute_once) is bounded and genuinely enforced
 # (subprocess kill) - but the Gemini API call itself had no timeout at all: a hung
@@ -34,6 +40,13 @@ MAX_AUTO_RETRY_DELAY_SECONDS = 90
 class QuotaExceededError(RuntimeError):
     """Raised when the Gemini API rejects a call for exceeding a rate/quota limit.
     Distinct from other failures because retrying with corrected code can't fix it."""
+
+
+class ModelUnavailableError(RuntimeError):
+    """Raised when Gemini keeps answering 503 "model is currently experiencing high
+    demand" through every retry (and the fallback model, if one is set). A temporary
+    capacity problem on Google's side - not a code bug, so not worth a corrected
+    attempt either."""
 
 
 class MissingApiKeyError(RuntimeError):
@@ -80,13 +93,23 @@ Rules:
   create, drop, or alter tables.
 - Map the source columns onto the target schema, handling missing/malformed values sensibly
   (e.g. skip rows without a usable app id, coerce types, split delimited genre lists).
-- Use INSERT OR IGNORE / INSERT OR REPLACE as appropriate to avoid unique-constraint failures
-  on re-runs (e.g. dim_game.app_id, dim_genre.genre_name).
-- fact_game has a UNIQUE constraint on (game_sk, date_sk, platform_sk). Use
-  INSERT OR REPLACE INTO fact_game (not plain INSERT) so re-running the same file on
-  the same day updates that snapshot instead of accumulating duplicate rows.
-- For dim_date, look up the existing date_sk for the snapshot/import date (today) rather than
-  inserting new rows.
+- Use INSERT OR IGNORE for dim_game, dim_genre and bridge_game_genre, then look the surrogate
+  key up with a SELECT. NEVER use INSERT OR REPLACE on dim_game or dim_genre: REPLACE deletes
+  and re-inserts the row with a NEW game_sk/genre_sk, which breaks the fact rows pointing at
+  the old key. To refresh a game's attributes, follow the INSERT OR IGNORE with an UPDATE.
+- dim_game.app_id is the store's numeric app id stored as plain text, e.g. '2539430' -
+  never '2539430.0', never an int, and never the game's name.
+- fact_game has a UNIQUE constraint on (game_sk, date_sk, platform_sk), and all three are
+  NOT NULL. Use INSERT OR REPLACE INTO fact_game (not plain INSERT) so re-running the same
+  file on the same day updates that snapshot instead of accumulating duplicate rows.
+- date_sk is the snapshot/import date (today), NOT the game's release date: look up the
+  single existing dim_date row for today once (date_sk = int(YYYYMMDD)) and use it for every
+  fact row. Do not insert new dim_date rows. The release date belongs in
+  dim_game.release_date only.
+- dim_game.release_date must be an ISO 'YYYY-MM-DD' string (e.g. 'Aug 1, 2023' ->
+  '2023-08-01'), whatever format the source uses - parse it, e.g. with
+  pd.to_datetime(..., format='mixed', errors='coerce').dt.strftime('%Y-%m-%d'). Never
+  store the source's display text as-is.
 - For dim_platform, look up the existing platform_sk matching the game's OS support flags
   rather than inserting new rows.
 - Do NOT call conn.commit() or conn.close() — the caller manages the transaction.
@@ -192,10 +215,8 @@ def explain_mapping(code: str, ddl: str) -> list[dict]:
     network, malformed JSON); callers treat this as optional and catch accordingly."""
     quota_guard.check_and_reserve()
 
-    client = _get_client()
     prompt = MAPPING_PROMPT_TEMPLATE.format(ddl=ddl, code=code)
-    response = client.models.generate_content(model=MODEL_NAME, contents=prompt)
-    data = json.loads(_extract_json_block(response.text))
+    data = json.loads(_extract_json_block(_generate_text(prompt)))
     if not isinstance(data, list):
         raise ValueError("Expected a JSON array from the mapping-summary prompt")
     return data
@@ -217,6 +238,108 @@ def _extract_retry_delay_seconds(exc: genai_errors.APIError) -> float | None:
     return None
 
 
+def _is_rate_limited(exc: genai_errors.APIError) -> bool:
+    return exc.code == 429 or exc.status == "RESOURCE_EXHAUSTED"
+
+
+def _is_overloaded(exc: genai_errors.APIError) -> bool:
+    """Google's "This model is currently experiencing high demand" - a temporary,
+    server-side capacity problem. Observed lasting minutes at a time across every
+    Flash model at once, so it's worth waiting out (and, failing that, switching
+    model) rather than failing the whole job on the first one."""
+    return exc.code == 503 or exc.status == "UNAVAILABLE"
+
+
+def _generate_text(prompt: str) -> str:
+    """Text-in/text-out call on the ETL model (MODEL_NAME, then FALLBACK_MODEL_NAME)."""
+    models = [MODEL_NAME]
+    if FALLBACK_MODEL_NAME and FALLBACK_MODEL_NAME != MODEL_NAME:
+        models.append(FALLBACK_MODEL_NAME)
+    response, _ = call_gemini(prompt, models)
+    return response.text
+
+
+def call_gemini(
+    contents,
+    models: list[str],
+    config: genai_types.GenerateContentConfig | None = None,
+) -> tuple[genai_types.GenerateContentResponse, str]:
+    """One Gemini generate_content call with the retry policy shared by every Gemini
+    call in the app (ETL generation here, and the chatbot). Returns the response and
+    the model that actually produced it.
+    - 429 rate limit: wait out a short RetryInfo hint once, else QuotaExceededError
+      (a plan/billing limit - retrying can't fix it).
+    - 503 overloaded: retry the same model after each OVERLOAD_RETRY_DELAYS_SECONDS
+      wait, then move on to the next model in `models`, else ModelUnavailableError.
+    - Network timeout: GenerationTimeoutError.
+    Callers reserve quota (quota_guard) once per logical call; these transparent
+    retries of the identical request don't count against it again."""
+    client = _get_client()
+
+    last_overload: genai_errors.APIError | None = None
+    for model in models:
+        rate_limit_retried = False
+        overload_retries = 0
+        while True:
+            logger.info("Calling Gemini model=%s...", model)
+            started = time.monotonic()
+            try:
+                response = client.models.generate_content(model=model, contents=contents, config=config)
+                logger.info("Gemini model=%s responded in %.1fs", model, time.monotonic() - started)
+                return response, model
+            except httpx.TimeoutException as exc:
+                logger.warning("Gemini API call timed out after %ds", GEMINI_HTTP_TIMEOUT_SECONDS)
+                raise GenerationTimeoutError(
+                    f"Gemini did not respond within {GEMINI_HTTP_TIMEOUT_SECONDS}s - likely a "
+                    "network/connectivity issue talking to Google's API, not a problem with "
+                    "the prompt or the data. Try again."
+                ) from exc
+            except genai_errors.APIError as exc:
+                if _is_rate_limited(exc):
+                    retry_delay = _extract_retry_delay_seconds(exc)
+                    if (
+                        not rate_limit_retried
+                        and retry_delay is not None
+                        and retry_delay <= MAX_AUTO_RETRY_DELAY_SECONDS
+                    ):
+                        logger.warning(
+                            "Gemini rate limit hit, waiting %.0fs and retrying once: %s",
+                            retry_delay, exc.message,
+                        )
+                        rate_limit_retried = True
+                        time.sleep(retry_delay + 1)
+                        continue
+                    logger.warning("Gemini quota/rate limit hit: %s", exc.message)
+                    raise QuotaExceededError(
+                        f"Gemini API quota exceeded for model '{model}': {exc.message} "
+                        "This is a plan/billing limit, not a code bug - retrying with "
+                        "corrected code won't help. Wait for the quota to reset or upgrade "
+                        "your Google AI Studio plan, then try again."
+                    ) from exc
+                if _is_overloaded(exc):
+                    last_overload = exc
+                    if overload_retries < len(OVERLOAD_RETRY_DELAYS_SECONDS):
+                        delay = OVERLOAD_RETRY_DELAYS_SECONDS[overload_retries]
+                        overload_retries += 1
+                        logger.warning(
+                            "Gemini model=%s overloaded (503), retry %d/%d in %ds",
+                            model, overload_retries, len(OVERLOAD_RETRY_DELAYS_SECONDS), delay,
+                        )
+                        time.sleep(delay)
+                        continue
+                    logger.warning("Gemini model=%s still overloaded after retries", model)
+                    break  # next model, if any
+                raise
+
+    raise ModelUnavailableError(
+        f"Gemini model(s) {', '.join(models)} are overloaded right now (503 "
+        "'high demand') and stayed that way through every retry. This is a temporary "
+        "problem on Google's side, not a bug in the code or the data - try again in a "
+        "few minutes, or set GEMINI_MODEL / GEMINI_FALLBACK_MODEL in .env to a less "
+        "busy model (e.g. a -lite one)."
+    ) from last_overload
+
+
 def generate_etl_code(
     file_format: str,
     ddl: str,
@@ -226,53 +349,7 @@ def generate_etl_code(
     previous_error_was_timeout: bool = False,
 ) -> str:
     quota_guard.check_and_reserve()
-
-    client = _get_client()
     prompt = _build_prompt(
         file_format, ddl, sample, previous_code, previous_error, previous_error_was_timeout
     )
-    logger.info("Calling Gemini model=%s (prompt=%d chars)...", MODEL_NAME, len(prompt))
-    started = time.monotonic()
-    try:
-        response = client.models.generate_content(model=MODEL_NAME, contents=prompt)
-    except httpx.TimeoutException as exc:
-        logger.warning("Gemini API call timed out after %ds", GEMINI_HTTP_TIMEOUT_SECONDS)
-        raise GenerationTimeoutError(
-            f"Gemini did not respond within {GEMINI_HTTP_TIMEOUT_SECONDS}s - likely a "
-            "network/connectivity issue talking to Google's API, not a problem with the "
-            "prompt or the data. Try again."
-        ) from exc
-    except genai_errors.APIError as exc:
-        if exc.code == 429 or exc.status == "RESOURCE_EXHAUSTED":
-            retry_delay = _extract_retry_delay_seconds(exc)
-            if retry_delay is not None and retry_delay <= MAX_AUTO_RETRY_DELAY_SECONDS:
-                logger.warning(
-                    "Gemini rate limit hit, waiting %.0fs and retrying once: %s",
-                    retry_delay, exc.message,
-                )
-                time.sleep(retry_delay + 1)
-                try:
-                    response = client.models.generate_content(model=MODEL_NAME, contents=prompt)
-                    logger.info(
-                        "Gemini responded in %.1fs after rate-limit retry (%d chars)",
-                        time.monotonic() - started, len(response.text),
-                    )
-                    return _extract_code(response.text)
-                except genai_errors.APIError as retry_exc:
-                    exc = retry_exc
-                except httpx.TimeoutException as timeout_exc:
-                    raise GenerationTimeoutError(
-                        f"Gemini did not respond within {GEMINI_HTTP_TIMEOUT_SECONDS}s "
-                        "(after a rate-limit retry) - likely a network/connectivity "
-                        "issue, not a problem with the prompt or the data. Try again."
-                    ) from timeout_exc
-            logger.warning("Gemini quota/rate limit hit: %s", exc.message)
-            raise QuotaExceededError(
-                f"Gemini API quota exceeded for model '{MODEL_NAME}': {exc.message} "
-                "This is a plan/billing limit, not a code bug - retrying with corrected "
-                "code won't help. Wait for the quota to reset or upgrade your Google AI "
-                "Studio plan, then try again."
-            ) from exc
-        raise
-    logger.info("Gemini responded in %.1fs (%d chars)", time.monotonic() - started, len(response.text))
-    return _extract_code(response.text)
+    return _extract_code(_generate_text(prompt))

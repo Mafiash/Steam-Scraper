@@ -15,6 +15,12 @@ USAGE_FILE = Path(__file__).resolve().parent.parent / "data" / "gemini_usage.jso
 # lower it back down if you're still on the free tier, or raise it further as needed.
 DAILY_BUDGET = int(os.getenv("GEMINI_DAILY_CALL_BUDGET", "200"))
 
+# The chatbot gets its own, separate budget: one chat message can take several Gemini
+# calls (one per tool round), so sharing the ETL budget - 18/day on the free tier -
+# would let a few minutes of chatting block every upload for the rest of the day. It
+# also runs on a -lite model, which Google gives a much larger free-tier quota.
+CHAT_DAILY_BUDGET = int(os.getenv("GEMINI_CHAT_DAILY_CALL_BUDGET", "300"))
+
 _lock = threading.Lock()
 
 
@@ -28,15 +34,20 @@ def _today() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+def _fresh() -> dict:
+    return {"date": _today(), "count": 0, "chat_count": 0}
+
+
 def _load() -> dict:
     if not USAGE_FILE.exists():
-        return {"date": _today(), "count": 0}
+        return _fresh()
     try:
         data = json.loads(USAGE_FILE.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
-        return {"date": _today(), "count": 0}
+        return _fresh()
     if data.get("date") != _today():
-        return {"date": _today(), "count": 0}
+        return _fresh()
+    data.setdefault("chat_count", 0)  # usage files written before the chat budget existed
     return data
 
 
@@ -53,6 +64,9 @@ def get_usage() -> dict:
             "count": data["count"],
             "budget": DAILY_BUDGET,
             "remaining": max(0, DAILY_BUDGET - data["count"]),
+            "chat_count": data["chat_count"],
+            "chat_budget": CHAT_DAILY_BUDGET,
+            "chat_remaining": max(0, CHAT_DAILY_BUDGET - data["chat_count"]),
         }
 
 
@@ -69,4 +83,18 @@ def check_and_reserve() -> None:
                 "GEMINI_DAILY_CALL_BUDGET or wait for tomorrow's reset."
             )
         data["count"] += 1
+        _save(data)
+
+
+def check_and_reserve_chat() -> None:
+    """check_and_reserve() for the chatbot's separate budget (CHAT_DAILY_BUDGET)."""
+    with _lock:
+        data = _load()
+        if data["chat_count"] >= CHAT_DAILY_BUDGET:
+            raise BudgetExceededError(
+                f"Local daily chatbot budget ({CHAT_DAILY_BUDGET} Gemini calls) is used up "
+                f"for today ({data['date']} UTC) - raise GEMINI_CHAT_DAILY_CALL_BUDGET or "
+                "wait for tomorrow's reset."
+            )
+        data["chat_count"] += 1
         _save(data)

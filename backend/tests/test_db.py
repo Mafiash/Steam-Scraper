@@ -1,5 +1,7 @@
 import sqlite3
 
+import pytest
+
 from app import db
 
 
@@ -247,7 +249,7 @@ def test_migration_adds_unique_constraint_and_dedupes_old_rows(tmp_path):
     )
     raw.commit()
 
-    db._migrate_fact_game_unique_constraint(raw)
+    db._migrate_fact_game_constraints(raw)
     raw.commit()
 
     rows = raw.execute(
@@ -268,6 +270,79 @@ def test_migration_is_a_noop_on_a_fresh_database(conn):
     # it again must not error or change anything (idempotency, since it also runs
     # on every ordinary startup, not just genuinely-old databases).
     before = conn.execute("SELECT COUNT(*) FROM fact_game").fetchone()[0]
-    db._migrate_fact_game_unique_constraint(conn)
+    db._migrate_fact_game_constraints(conn)
     after = conn.execute("SELECT COUNT(*) FROM fact_game").fetchone()[0]
     assert before == after == 0
+
+
+def _insert_snapshot(conn, game_sk, date_sk, platform_sk):
+    conn.execute(
+        "INSERT OR REPLACE INTO fact_game (game_sk, date_sk, platform_sk, price_usd) VALUES (?, ?, ?, 9.99)",
+        (game_sk, date_sk, platform_sk),
+    )
+
+
+def test_reimporting_the_same_snapshot_does_not_duplicate_it(conn):
+    game_sk = _insert_complete_game(conn, "reimported")
+    for _ in range(2):  # same file uploaded twice on the same day
+        _insert_snapshot(conn, game_sk, 20200315, 1)
+    conn.commit()
+    assert conn.execute("SELECT COUNT(*) FROM fact_game").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("column", ["game_sk", "date_sk", "platform_sk"])
+def test_fact_game_rejects_a_null_key_column(conn, column):
+    # Regression test for the re-upload doubling bug: SQLite treats NULLs as
+    # distinct, so a NULL key used to slip past UNIQUE(game_sk, date_sk, platform_sk)
+    # and add one more row per upload. It must now fail outright instead.
+    game_sk = _insert_complete_game(conn, "null-key")
+    key = {"game_sk": game_sk, "date_sk": 20200316, "platform_sk": 1}
+    key[column] = None
+    with pytest.raises(sqlite3.IntegrityError, match="NOT NULL"):
+        _insert_snapshot(conn, key["game_sk"], key["date_sk"], key["platform_sk"])
+
+
+def test_migration_adds_not_null_and_drops_null_key_rows(tmp_path):
+    # The intermediate shape: UNIQUE already in place but key columns nullable,
+    # with NULL-date rows duplicated by re-uploads.
+    path = tmp_path / "unique_but_nullable.db"
+    raw = sqlite3.connect(path)
+    raw.execute("""
+        CREATE TABLE fact_game (
+            fact_sk INTEGER PRIMARY KEY AUTOINCREMENT,
+            game_sk INT, date_sk INT, platform_sk INT,
+            price_usd DECIMAL(10,2), discount_pct INT, peak_ccu INT,
+            positive_reviews INT, negative_reviews INT, average_playtime_mins INT,
+            UNIQUE (game_sk, date_sk, platform_sk)
+        )
+    """)
+    raw.executemany(
+        "INSERT INTO fact_game (game_sk, date_sk, platform_sk, price_usd) VALUES (?, ?, ?, 1.0)",
+        [(1, None, 1), (1, None, 1), (2, 20200101, 1)],
+    )
+    raw.commit()
+
+    db._migrate_fact_game_constraints(raw)
+    raw.commit()
+
+    assert raw.execute("SELECT game_sk, date_sk FROM fact_game").fetchall() == [(2, 20200101)]
+    ddl = " ".join(raw.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='fact_game'"
+    ).fetchone()[0].upper().split())
+    assert "DATE_SK INT NOT NULL" in ddl
+    assert not db._fact_game_needs_migration(ddl)
+    raw.close()
+
+
+def test_normalize_release_dates_rewrites_display_text_to_iso(conn):
+    # Regression test: a games.json run stored 'May 6, 2019' as-is, which
+    # strftime('%Y', ...) can't read, emptying the price-by-year chart.
+    rows = [("a", "May 6, 2019"), ("b", "Jul 29, 2016"), ("c", "2020-01-02"), ("d", "Coming soon"), ("e", None)]
+    conn.executemany("INSERT INTO dim_game (app_id, release_date) VALUES (?, ?)", rows)
+    conn.commit()
+
+    result = db.normalize_release_dates(conn)
+
+    assert result == {"normalized": 2, "unparseable": 1}
+    stored = dict(conn.execute("SELECT app_id, release_date FROM dim_game").fetchall())
+    assert stored == {"a": "2019-05-06", "b": "2016-07-29", "c": "2020-01-02", "d": "Coming soon", "e": None}

@@ -12,25 +12,38 @@ This guide is about *using* the running app. For architecture/internals, see the
 
 ## Requirements
 
-- [Docker Desktop](https://www.docker.com/products/docker-desktop/) — the only thing you
-  need installed. No local Python/Node setup required.
-- A Gemini API key, free at [aistudio.google.com](https://aistudio.google.com/apikey).
+Either of these works - pick whichever you have:
+
+- **Without Docker:** [Python 3.10+](https://www.python.org/downloads/) (tick *"Add
+  python.exe to PATH"* in the installer) and [Node.js LTS](https://nodejs.org/). Node is
+  only used to build the web interface on the first run and after frontend changes.
+- **With Docker:** [Docker Desktop](https://www.docker.com/products/docker-desktop/) and
+  nothing else.
+
+You also need a Gemini API key, free at [aistudio.google.com](https://aistudio.google.com/apikey).
 
 ## Starting the app
 
-1. Copy `.env.example` to `.env` and paste your key into `GEMINI_API_KEY`.
+1. Put your key in a `.env` file: copy `.env.example` to `.env` (next to
+   `docker-compose.yml` - this location works for both ways of running) and paste your key
+   into `GEMINI_API_KEY`. Without Docker, `backend\.env` works too.
 2. Run it:
-   - **Windows:** double-click [start.bat](start.bat).
-   - **Mac/Linux:** `./start.sh` (or double-click it, if your file manager runs it).
-   - **Manually, any OS:** `docker compose up --build`.
-3. Wait for the build (a minute or two the first time), then open
-   **http://localhost:8000** — the launcher scripts do this for you automatically.
+   - **Windows:** double-click [start.bat](start.bat). It uses Docker if it is installed,
+     and otherwise runs [start-local.bat](start-local.bat), which needs no Docker. You can
+     also double-click `start-local.bat` directly.
+   - **Mac/Linux (Docker):** `./start.sh`, or `docker compose up --build`.
+3. The first run takes a few minutes (installing packages, building the interface); later
+   starts take seconds. The browser opens **http://localhost:8000** by itself.
+4. **Without Docker**, the app runs in the console window: closing it (or pressing Ctrl+C)
+   stops the app. Everything it installs stays inside the project folder (`.venv`,
+   `frontend
+ode_modules`).
 
 Don't have a key yet, or want to change it later without editing `.env` and restarting?
 Click the **⚙ gear icon** in the top navbar once the app is open — see [Settings](#settings-api-key)
 below.
 
-## The three pages
+## The pages
 
 ### 1. Upload
 
@@ -90,6 +103,30 @@ Two things:
   one click away, your last 10 queries are remembered (locally, in your browser), and
   results can be exported to CSV.
 
+### 5. Assistant
+
+A chatbot (**Steam Assistant**) that works on the loaded data, so you don't have to write
+SQL yourself. Ask in plain English or Polish, for example:
+
+- *"Recommend me a game"* - it asks a few short questions first (games you like, genres,
+  budget, platform), then recommends.
+- *"I loved Hades and Dead Cells, budget $15, Windows"* - recommends right away, ranked by
+  similarity to those games and by review score (adjusted for how many reviews a game has,
+  so 95% of 10,000 reviews beats 100% of 3).
+- *"Which genres have the best reviews?"*, *"How has the average price changed by year?"*,
+  *"Tell me about Terraria"*, or any custom question, answered with SQL.
+
+It remembers what you said earlier in the conversation ("same budget, but racing games").
+Under each answer, **N actions on the database** expands to show every tool it ran, with
+the SQL and result tables, so you can check where each number came from. It can only
+**read** the data: its database connection is read-only, so it can't change or delete
+anything. It needs data loaded first (Upload page).
+
+It uses its own Gemini model (`GEMINI_CHAT_MODEL`, default `gemini-3.5-flash-lite`, with
+`GEMINI_CHAT_FALLBACK_MODEL` if that one is overloaded) and its own daily call budget
+(`GEMINI_CHAT_DAILY_CALL_BUDGET`, default 300). One message can take a few calls when
+it runs several tools, and chatting never uses up the ETL budget.
+
 ### Settings (API key)
 
 Click **⚙** in the navbar. You can paste an API key here instead of (or in addition to)
@@ -131,9 +168,23 @@ cut a smaller sample first (e.g. the first few hundred rows) and upload that ins
   or a previous container is still running — check with `docker compose logs` and
   `docker compose down` if needed, then start again.
 
-## Running tests / without Docker
+## Running the tests
 
-Both are optional and covered in the (Polish) [README.md](README.md#testy) — short
-version: `cd backend && pip install -r ../requirements.txt && pytest` runs the backend
-test suite (no API key or network needed), and the README's "Uruchomienie — bez Dockera"
-section covers running the backend/frontend as two separate dev processes.
+Double-click [run-tests.bat](run-tests.bat) (after `start-local.bat` has run once), or run
+`cd backend && pytest` in the project's Python environment. The suite needs no API key or
+network - Gemini is mocked. For development with live reload (backend and frontend as two
+separate processes), see the "Uruchomienie — bez Dockera" section of the (Polish)
+[README.md](README.md).
+
+## Trying it out - a quick walkthrough
+
+1. **Upload** - drop `games.csv` (or `games.json`) and click **Run ETL pipeline**. Wait
+   for the pipeline page to show *success* (a minute or two for the full dataset).
+2. **Upload the same file again** - the game counts on the Dashboard / Warehouse page must
+   stay the same (re-imports on the same day update rows, they don't duplicate them).
+3. **Dashboard** - browse the games, charts and decision-support lists.
+4. **Warehouse** - check the row counts, try the example SQL queries.
+5. **Assistant** - click a suggestion, or ask e.g. *"I loved Hades, what should I play
+   under $15?"* and then *"tell me more about the first one"*.
+6. **Clear database** (Dashboard) - everything empties; while an import is still running
+   this is refused on purpose.

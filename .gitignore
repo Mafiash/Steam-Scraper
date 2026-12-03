@@ -236,3 +236,5 @@ backend/generated_etl/*.py
 
 # Local scratch datasets (e.g. manually downloaded from Kaggle) - never committed
 /data/
+/games.csv
+/games.json

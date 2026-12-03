@@ -54,9 +54,9 @@ DDL_STATEMENTS = [
     """
     CREATE TABLE IF NOT EXISTS fact_game (
         fact_sk INTEGER PRIMARY KEY AUTOINCREMENT,
-        game_sk INT REFERENCES dim_game(game_sk),
-        date_sk INT REFERENCES dim_date(date_sk),
-        platform_sk INT REFERENCES dim_platform(platform_sk),
+        game_sk INT NOT NULL REFERENCES dim_game(game_sk),
+        date_sk INT NOT NULL REFERENCES dim_date(date_sk),
+        platform_sk INT NOT NULL REFERENCES dim_platform(platform_sk),
         price_usd DECIMAL(10,2),
         discount_pct INT,
         peak_ccu INT,
@@ -70,6 +70,12 @@ DDL_STATEMENTS = [
     # fact_game row per game with no way to tell it apart from the last run's -
     # the UNIQUE constraint above lets generated code use INSERT OR REPLACE instead,
     # so a same-day re-import updates that snapshot rather than duplicating it.
+    # The NOT NULLs on the three key columns are what make that UNIQUE actually
+    # hold: SQLite treats every NULL as distinct from every other NULL, so a row
+    # whose date_sk/platform_sk lookup came back empty (e.g. generated code keying
+    # date_sk off a pre-2015 release date, outside the dim_date seed) slipped past
+    # the constraint and was duplicated on every re-upload. Now such an insert
+    # fails instead, and the error goes back to the LLM for a corrected attempt.
     "CREATE INDEX IF NOT EXISTS idx_dim_game_name ON dim_game(game_name)",
     "CREATE INDEX IF NOT EXISTS idx_fact_game_game_sk ON fact_game(game_sk)",
 ]
@@ -141,9 +147,9 @@ SCHEMA_INFO: list[dict] = [
         "kind": "fact",
         "columns": [
             {"name": "fact_sk", "type": "INTEGER", "key": "PK"},
-            {"name": "game_sk", "type": "INT", "key": "FK → dim_game.game_sk"},
-            {"name": "date_sk", "type": "INT", "key": "FK → dim_date.date_sk"},
-            {"name": "platform_sk", "type": "INT", "key": "FK → dim_platform.platform_sk"},
+            {"name": "game_sk", "type": "INT NOT NULL", "key": "FK → dim_game.game_sk"},
+            {"name": "date_sk", "type": "INT NOT NULL", "key": "FK → dim_date.date_sk"},
+            {"name": "platform_sk", "type": "INT NOT NULL", "key": "FK → dim_platform.platform_sk"},
             {"name": "price_usd", "type": "DECIMAL(10,2)", "key": ""},
             {"name": "discount_pct", "type": "INT", "key": ""},
             {"name": "peak_ccu", "type": "INT", "key": ""},
@@ -182,38 +188,49 @@ def get_connection() -> sqlite3.Connection:
     return conn
 
 
-def _migrate_fact_game_unique_constraint(conn: sqlite3.Connection) -> None:
-    """fact_game gained a UNIQUE(game_sk, date_sk, platform_sk) constraint after the
-    table may already have existed without it - CREATE TABLE IF NOT EXISTS never
-    retrofits an existing table, and clearing data (DELETE FROM) doesn't touch the
-    schema either. Detect the old shape and migrate in place, deduplicating any
-    existing rows by keeping the most-recently-inserted one per (game_sk, date_sk,
+_FACT_GAME_DDL = next(s for s in DDL_STATEMENTS if "TABLE IF NOT EXISTS fact_game" in s)
+_FACT_GAME_KEY_COLUMNS = ("game_sk", "date_sk", "platform_sk")
+
+
+def _fact_game_needs_migration(table_sql: str) -> bool:
+    """True if an existing fact_game predates the UNIQUE(game_sk, date_sk,
+    platform_sk) constraint or the NOT NULLs on those three columns."""
+    normalized = " ".join(table_sql.upper().split())
+    if "UNIQUE" not in normalized:
+        return True
+    return any(f"{col.upper()} INT NOT NULL" not in normalized for col in _FACT_GAME_KEY_COLUMNS)
+
+
+def get_readonly_connection() -> sqlite3.Connection:
+    """A connection SQLite itself refuses to write through (PRAGMA query_only), for
+    running SQL nobody reviewed - the chatbot's model-written queries and the SQL
+    console. Checking the statement's first keyword isn't enough on its own: SQLite
+    accepts `WITH x AS (SELECT 1) DELETE FROM fact_game`, which starts with WITH."""
+    conn = get_connection()
+    conn.execute("PRAGMA query_only = ON;")
+    return conn
+
+
+def _migrate_fact_game_constraints(conn: sqlite3.Connection) -> None:
+    """fact_game gained UNIQUE(game_sk, date_sk, platform_sk) and then NOT NULL on
+    those three columns after the table may already have existed without them -
+    CREATE TABLE IF NOT EXISTS never retrofits an existing table, and clearing data
+    (DELETE FROM) doesn't touch the schema either. Detect an old shape and migrate in
+    place: rows with a NULL key column are dropped (they're exactly the ones the
+    UNIQUE couldn't deduplicate, piling up one copy per re-upload), and the rest are
+    deduplicated by keeping the most-recently-inserted one per (game_sk, date_sk,
     platform_sk) - the same "later snapshot wins" semantics INSERT OR REPLACE gives
     going forward.
     """
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='fact_game'"
     ).fetchone()
-    if row is None or row[0] is None or "UNIQUE" in row[0].upper():
+    if row is None or row[0] is None or not _fact_game_needs_migration(row[0]):
         return  # doesn't exist yet (fresh DB) or already migrated
 
-    logger.info("Migrating fact_game to add UNIQUE(game_sk, date_sk, platform_sk)...")
+    logger.info("Migrating fact_game to add UNIQUE + NOT NULL on (game_sk, date_sk, platform_sk)...")
     conn.execute("ALTER TABLE fact_game RENAME TO fact_game_old")
-    conn.execute("""
-        CREATE TABLE fact_game (
-            fact_sk INTEGER PRIMARY KEY AUTOINCREMENT,
-            game_sk INT REFERENCES dim_game(game_sk),
-            date_sk INT REFERENCES dim_date(date_sk),
-            platform_sk INT REFERENCES dim_platform(platform_sk),
-            price_usd DECIMAL(10,2),
-            discount_pct INT,
-            peak_ccu INT,
-            positive_reviews INT,
-            negative_reviews INT,
-            average_playtime_mins INT,
-            UNIQUE (game_sk, date_sk, platform_sk)
-        )
-    """)
+    conn.execute(_FACT_GAME_DDL)
     conn.execute("""
         INSERT OR REPLACE INTO fact_game
             (fact_sk, game_sk, date_sk, platform_sk, price_usd, discount_pct,
@@ -221,19 +238,23 @@ def _migrate_fact_game_unique_constraint(conn: sqlite3.Connection) -> None:
         SELECT fact_sk, game_sk, date_sk, platform_sk, price_usd, discount_pct,
                peak_ccu, positive_reviews, negative_reviews, average_playtime_mins
         FROM fact_game_old
+        WHERE game_sk IS NOT NULL AND date_sk IS NOT NULL AND platform_sk IS NOT NULL
         ORDER BY fact_sk
     """)
     before = conn.execute("SELECT COUNT(*) FROM fact_game_old").fetchone()[0]
     after = conn.execute("SELECT COUNT(*) FROM fact_game").fetchone()[0]
     conn.execute("DROP TABLE fact_game_old")
-    logger.info("Migration done: %d rows -> %d rows (%d duplicates removed)", before, after, before - after)
+    logger.info(
+        "Migration done: %d rows -> %d rows (%d duplicate or NULL-key rows removed)",
+        before, after, before - after,
+    )
 
 
 def init_db() -> None:
     conn = get_connection()
     try:
         with conn:
-            _migrate_fact_game_unique_constraint(conn)
+            _migrate_fact_game_constraints(conn)
             for statement in DDL_STATEMENTS:
                 conn.execute(statement)
             _seed_dim_platform(conn)
@@ -281,6 +302,41 @@ def clear_data() -> None:
             )
     finally:
         conn.close()
+
+
+_ISO_DATE_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"
+
+
+def normalize_release_dates(conn: sqlite3.Connection) -> dict:
+    """Rewrites every dim_game.release_date that isn't ISO 'YYYY-MM-DD' (e.g. the raw
+    'May 6, 2019' a games.json run stored) into ISO form. The analytics queries read
+    the year with strftime('%Y', release_date), which returns NULL for anything else,
+    so one import storing display text silently emptied the price-by-year chart for
+    every game it touched. Like remove_incomplete_games, this is deterministic backend
+    logic rather than something every generated script must remember to get right.
+    Values that can't be parsed as a date are left as they are."""
+    import pandas as pd  # local: db.py is otherwise pandas-free
+
+    rows = conn.execute(
+        "SELECT game_sk, release_date FROM dim_game "
+        f"WHERE release_date IS NOT NULL AND release_date NOT GLOB '{_ISO_DATE_GLOB}'"
+    ).fetchall()
+    if not rows:
+        return {"normalized": 0, "unparseable": 0}
+
+    game_sks, raw = zip(*rows)
+    parsed = pd.to_datetime(pd.Series(raw, dtype="object").astype(str), format="mixed", errors="coerce")
+    updates = [
+        (ts.strftime("%Y-%m-%d"), game_sk)
+        for game_sk, ts in zip(game_sks, parsed)
+        if not pd.isna(ts)
+    ]
+    with conn:
+        conn.executemany("UPDATE dim_game SET release_date = ? WHERE game_sk = ?", updates)
+    unparseable = len(rows) - len(updates)
+    if unparseable:
+        logger.warning("normalize_release_dates: %d value(s) could not be parsed, left as-is", unparseable)
+    return {"normalized": len(updates), "unparseable": unparseable}
 
 
 _INCOMPLETE_FACT_CHECK = """

@@ -1,0 +1,6 @@
+# Windows batch files need CRLF line endings (labels/goto can misbehave with LF),
+# shell scripts need LF (a CRLF shebang line fails with "bad interpreter") -
+# regardless of each contributor's core.autocrlf setting.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sh text eol=lf

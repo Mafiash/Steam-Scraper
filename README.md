@@ -86,13 +86,30 @@ Aplikacja pod http://localhost:8000.
 ### Jedno kliknięcie
 
 - Windows: dwuklik na [start.bat](start.bat) — odpala `docker compose up` w tle i sam
-  otwiera http://localhost:8000 w przeglądarce, gdy backend odpowie.
+  otwiera http://localhost:8000 w przeglądarce, gdy backend odpowie. **Jeśli Dockera nie
+  ma**, sam przełącza się na [start-local.bat](start-local.bat) (patrz niżej).
 - Mac/Linux: `./start.sh` (lub dwuklik, jeśli ustawione jako uruchamialne w Finderze).
 
 Oba skrypty zakładają, że Docker Desktop jest zainstalowany i uruchomiony oraz że `.env`
 z `GEMINI_API_KEY` istnieje w katalogu głównym repo (patrz wyżej). `docker-compose.yml`
 montuje `backend/data`, `backend/landing`, `backend/generated_etl` jako bind-mounty, więc
 warehouse.db i wygenerowany kod ETL lądują bezpośrednio w repo, nie tylko w kontenerze.
+
+## Uruchomienie — bez Dockera, jednym kliknięciem (Windows)
+
+Dwuklik na [start-local.bat](start-local.bat). Wymaga [Pythona 3.10+](https://www.python.org/downloads/)
+(z zaznaczonym "Add python.exe to PATH") i [Node.js LTS](https://nodejs.org/) (tylko do
+zbudowania frontendu). Skrypt:
+
+1. tworzy środowisko `.venv` w katalogu repo i instaluje `requirements.txt` (ponownie
+   tylko gdy plik się zmieni),
+2. buduje frontend (`npm install` + `npm run build`), gdy `frontend/dist` nie istnieje
+   albo jest starszy niż źródła,
+3. uruchamia backend na :8000 (który serwuje też zbudowany frontend) i otwiera przeglądarkę.
+
+Klucz API: `.env` w katalogu głównym albo `backend/.env` — albo wklejony w aplikacji
+(ikona ⚙). Zamknięcie okna konsoli zatrzymuje aplikację. Testy:
+[run-tests.bat](run-tests.bat).
 
 ## Uruchomienie — bez Dockera (dev / dwa procesy)
 
@@ -213,6 +230,9 @@ naprawiony w trakcie tego projektu (zobacz `skipped_all_incomplete` w wyniku job
 
 ## Testy
 
+Windows: dwuklik na [run-tests.bat](run-tests.bat) (po jednorazowym uruchomieniu
+`start-local.bat`). Ręcznie:
+
 ```bash
 cd backend
 pip install -r ../requirements.txt   # zawiera pytest
@@ -229,7 +249,21 @@ agregację porównania formatów ([backend/app/pipeline_stats.py](backend/app/pi
 oraz budowę promptu retry (w tym gałąź specjalnie dla timeoutu - patrz niżej) w
 [backend/app/llm_etl_generator.py](backend/app/llm_etl_generator.py). Nie wymagają
 `GEMINI_API_KEY` ani sieci — same wywołania Gemini (`generate_content`) celowo
-zostają poza zakresem testów jednostkowych.
+zostają poza zakresem testów jednostkowych (w testach retry/fallbacku i chatbota klient
+Gemini jest mockowany).
+
+## Asystent (chatbot)
+
+Strona **Assistant** ([backend/app/chatbot/](backend/app/chatbot/)) to czat z Gemini
+(`gemini-3.5-flash-lite`, function calling), który wykonuje akcje na hurtowni zamiast
+użytkownika: rekomenduje gry (pyta o ulubione gry, gatunki, budżet, platformę), liczy
+statystyki i w razie potrzeby pisze własny SQL. Narzędzia modelu (`tools.py`):
+`recommend_games` (ranking: dolna granica przedziału Wilsona dla odsetka pozytywnych
+recenzji + popularność + podobieństwo gatunków do lubianych gier, ważone IDF),
+`aggregate_stats`, `search_games`, `get_game_details`, `get_database_overview`,
+`list_genres` i `run_sql`. Wszystko działa na połączeniu tylko do odczytu
+(`PRAGMA query_only`), a pod każdą odpowiedzią UI pokazuje wykonane narzędzia, SQL
+i tabele wyników. Osobny dzienny limit wywołań (`GEMINI_CHAT_DAILY_CALL_BUDGET`).
 
 ## Otwarte pytania
 

@@ -8,6 +8,7 @@ import {
   GeminiUsage,
   setApiKey,
 } from "./api/client";
+import Chat from "./pages/Chat";
 import Dashboard from "./pages/Dashboard";
 import PipelineRun from "./pages/PipelineRun";
 import Upload from "./pages/Upload";
@@ -173,6 +174,9 @@ export default function App() {
           <NavLink to="/warehouse" className={({ isActive }) => `nav-link${isActive ? " active" : ""}`}>
             Warehouse
           </NavLink>
+          <NavLink to="/chat" className={({ isActive }) => `nav-link${isActive ? " active" : ""}`}>
+            Assistant
+          </NavLink>
         </div>
         <span className="navbar-spacer" />
         <GeminiUsageBadge />
@@ -200,6 +204,7 @@ export default function App() {
             <Route path="/pipeline/:jobId" element={<PipelineRun />} />
             <Route path="/dashboard" element={<Dashboard />} />
             <Route path="/warehouse" element={<Warehouse />} />
+            <Route path="/chat" element={<Chat />} />
           </Routes>
         </UploadStateProvider>
       </main>

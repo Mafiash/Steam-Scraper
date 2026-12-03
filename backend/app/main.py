@@ -18,9 +18,9 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("steam_etl.main")
 
-from . import analytics_queries, api_key_store, db, etl_runner, pipeline_stats, quota_guard, sql_console  # noqa: E402  (needs load_dotenv() first)
+from . import analytics_queries, api_key_store, chatbot, data_loader, db, etl_runner, llm_etl_generator, pipeline_stats, quota_guard, sql_console  # noqa: E402  (needs load_dotenv() first)
 from .format_detector import detect_format  # noqa: E402
-from .models import ApiKeyRequest, ETLJobStatus, SqlQueryRequest, UploadResponse  # noqa: E402
+from .models import ApiKeyRequest, ChatRequest, ChatResponse, ETLJobStatus, SqlQueryRequest, UploadResponse  # noqa: E402
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 REPO_ROOT = APP_ROOT.parent
@@ -89,6 +89,23 @@ _files: dict[str, dict] = {}
 _jobs: dict[str, ETLJobStatus] = {}
 _load_jobs()
 
+# Jobs whose background thread is still running in THIS process. Deliberately not
+# derived from _jobs' "running" status: a job persisted as running before a restart
+# has no thread anymore and must not block anything. While one is active, clearing
+# the warehouse or starting another job is refused - the job's subprocess commits
+# only when it finishes, so a clear issued mid-run was undone moments later (the
+# "data still there after clearing" symptom), and two overlapping jobs could both
+# write the same data.
+_active_jobs: set[str] = set()
+_active_jobs_lock = threading.Lock()
+
+
+def _busy_error(action: str) -> HTTPException:
+    return HTTPException(
+        409,
+        f"An ETL job is still running - wait for it to finish before {action}.",
+    )
+
 
 @api.post("/upload", response_model=UploadResponse)
 async def upload(file: UploadFile):
@@ -100,41 +117,6 @@ async def upload(file: UploadFile):
     _files[file_id] = {"path": dest, "format": fmt, "filename": file.filename}
     logger.info("Uploaded %s (%d bytes) -> file_id=%s, detected format=%s", file.filename, len(content), file_id, fmt)
     return UploadResponse(file_id=file_id, filename=file.filename, detected_format=fmt)
-
-
-def _load_json_dataframe(path: Path) -> pd.DataFrame:
-    with open(path, "r", encoding="utf-8") as f:
-        peek = f.read(256).lstrip()
-
-    if peek[:1] == "{":
-        # Top-level JSON object keyed by id, e.g. {"<app_id>": {...fields...}, ...}.
-        # pandas' default read_json orientation treats each top-level key as a COLUMN
-        # (games as columns, fields as rows) instead of a row - for a file with tens
-        # of thousands of games that turns a "10 row sample" into a 60M-character
-        # prompt (10 attribute-rows x every game as its own column). orient="index"
-        # makes each top-level key a row instead, which is what we actually want.
-        df = pd.read_json(path, orient="index")
-        df.index.name = "app_id"
-        return df.reset_index()
-
-    return pd.read_json(path)
-
-
-def _load_dataframe(path: Path, fmt: str) -> pd.DataFrame:
-    if fmt == "csv":
-        return pd.read_csv(path)
-    if fmt == "json":
-        return _load_json_dataframe(path)
-    if fmt == "xlsx":
-        return pd.read_excel(path)
-    # Reached only from _run_etl_job (a background thread, not a request handler) -
-    # HTTPException has no HTTP response to attach to there, so a plain exception
-    # with a clear message is what actually surfaces to the job's error field.
-    raise ValueError(
-        f"'{fmt}' isn't a supported tabular format - the ETL pipeline loads data into "
-        "a pandas DataFrame (rows/columns), which csv, json, and xlsx have and this "
-        "doesn't. Upload one of those instead."
-    )
 
 
 MAX_CELL_CHARS = 100
@@ -190,7 +172,7 @@ def _run_etl_job(job_id: str, file_id: str, meta: dict) -> None:
 
     try:
         report_step("Loading and parsing the uploaded file...")
-        df = _load_dataframe(meta["path"], meta["format"])
+        df = data_loader.load_dataframe(meta["path"], meta["format"])
         sample = _build_sample(df)
 
         outcome = etl_runner.run_etl_with_retries(
@@ -208,6 +190,13 @@ def _run_etl_job(job_id: str, file_id: str, meta: dict) -> None:
             # the cleanup pass below, not the ETL transaction itself.
             conn = db.get_connection()
             try:
+                report_step("Normalizing release dates to YYYY-MM-DD...")
+                dates = db.normalize_release_dates(conn)
+                if dates["normalized"]:
+                    logger.info("Job %s: normalized %d release date(s) to ISO", job_id, dates["normalized"])
+                    if outcome.get("result"):
+                        outcome["result"]["normalized_release_dates"] = dates["normalized"]
+
                 report_step("Removing games with any missing field...")
                 removed = db.remove_incomplete_games(conn)
                 if removed.get("skipped_all_incomplete"):
@@ -246,6 +235,9 @@ def _run_etl_job(job_id: str, file_id: str, meta: dict) -> None:
             status="failed",
             error=f"{exc.__class__.__name__}: {exc}",
         ))
+    finally:
+        with _active_jobs_lock:
+            _active_jobs.discard(job_id)
 
 
 @api.post("/etl/run/{file_id}", response_model=ETLJobStatus)
@@ -255,6 +247,10 @@ def run_etl(file_id: str):
         raise HTTPException(404, "Unknown file_id")
 
     job_id = str(uuid.uuid4())
+    with _active_jobs_lock:
+        if _active_jobs:
+            raise _busy_error("starting another one")
+        _active_jobs.add(job_id)
     initial_status = ETLJobStatus(job_id=job_id, file_id=file_id, status="running", logs=[])
     _set_job(job_id, initial_status)
 
@@ -354,7 +350,7 @@ def get_schema():
 
 @api.post("/sql/query")
 def run_sql_query(payload: SqlQueryRequest):
-    conn = db.get_connection()
+    conn = db.get_readonly_connection()
     try:
         return sql_console.run_readonly_query(conn, payload.sql)
     except sql_console.QueryError as exc:
@@ -367,14 +363,42 @@ def run_sql_query(payload: SqlQueryRequest):
 
 @api.delete("/warehouse")
 def clear_warehouse():
-    logger.info("Clearing warehouse data (dim_game, dim_genre, bridge_game_genre, fact_game)")
-    db.clear_data()
+    # Held for the whole clear so a job can't start between the check and the DELETEs.
+    with _active_jobs_lock:
+        if _active_jobs:
+            raise _busy_error("clearing the database")
+        logger.info("Clearing warehouse data (dim_game, dim_genre, bridge_game_genre, fact_game)")
+        db.clear_data()
     return {"status": "cleared"}
 
 
 @api.get("/gemini-usage")
 def gemini_usage():
     return quota_guard.get_usage()
+
+
+@api.get("/chat/status")
+def chat_status():
+    return chatbot.status()
+
+
+@api.post("/chat", response_model=ChatResponse)
+def chat(payload: ChatRequest):
+    """One chat turn with Steam Assistant (see app/chatbot). Stateless: the client
+    sends the visible conversation each time and gets back the reply plus every tool
+    the assistant ran to produce it."""
+    try:
+        return chatbot.chat([m.model_dump() for m in payload.messages])
+    except chatbot.ChatInputError as exc:
+        raise HTTPException(400, str(exc))
+    except llm_etl_generator.MissingApiKeyError as exc:
+        raise HTTPException(400, str(exc))
+    except (quota_guard.BudgetExceededError, llm_etl_generator.QuotaExceededError) as exc:
+        raise HTTPException(429, str(exc))
+    except llm_etl_generator.ModelUnavailableError as exc:
+        raise HTTPException(503, str(exc))
+    except llm_etl_generator.GenerationTimeoutError as exc:
+        raise HTTPException(504, str(exc))
 
 
 @api.get("/settings/api-key")
