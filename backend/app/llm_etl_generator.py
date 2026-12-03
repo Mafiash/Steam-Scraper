@@ -13,10 +13,10 @@ from . import api_key_store, quota_guard
 
 logger = logging.getLogger("steam_etl.llm_etl_generator")
 
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 # Optional second model to switch to when MODEL_NAME stays overloaded (503) through
 # every retry below. Empty = no fallback, fail with ModelUnavailableError instead.
-FALLBACK_MODEL_NAME = os.getenv("GEMINI_FALLBACK_MODEL", "").strip() or None
+FALLBACK_MODEL_NAME = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite").strip() or None
 
 # Waits between retries of the same request when Gemini answers 503 "high demand".
 OVERLOAD_RETRY_DELAYS_SECONDS = (5, 15, 30)
