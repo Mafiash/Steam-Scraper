@@ -66,7 +66,7 @@ def _get_client() -> genai.Client:
     api_key = api_key_store.get_api_key()
     if not api_key:
         raise MissingApiKeyError(
-            "No API key configured - set one in the app (⚙ Settings) or as "
+            "No API key configured - set one in the app (Settings, top-right) or as "
             "GEMINI_API_KEY in .env."
         )
     return genai.Client(

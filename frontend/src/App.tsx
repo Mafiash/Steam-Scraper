@@ -100,8 +100,8 @@ function SettingsModal({ onClose }: { onClose: () => void }) {
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2>Settings</h2>
-          <button className="modal-close" onClick={onClose} aria-label="Close">
-            ✕
+          <button className="modal-close" onClick={onClose}>
+            Close
           </button>
         </div>
 
@@ -181,20 +181,18 @@ export default function App() {
         <span className="navbar-spacer" />
         <GeminiUsageBadge />
         <button
-          className="icon-btn"
+          className="nav-btn"
           onClick={() => setShowSettings(true)}
-          aria-label="Settings"
-          title="Settings (API key)"
+          title="API key settings"
         >
-          ⚙
+          Settings
         </button>
         <button
-          className="icon-btn"
+          className="nav-btn"
           onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-          aria-label="Toggle dark mode"
-          title="Toggle dark mode"
+          title="Switch between light and dark mode"
         >
-          {theme === "dark" ? "☀️" : "🌙"}
+          {theme === "dark" ? "Light mode" : "Dark mode"}
         </button>
       </nav>
       <main>

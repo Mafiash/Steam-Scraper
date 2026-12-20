@@ -66,7 +66,7 @@ rem --- 4. API key + port, then start ------------------------------------------
 if not exist "backend\.env" if not exist ".env" (
     echo.
     echo  [i] No .env file found. You can paste your Gemini API key in the app itself:
-    echo      gear icon in the top-right corner. Or copy .env.example to backend\.env
+    echo      Settings button in the top-right corner. Or copy .env.example to backend\.env
     echo      and fill in GEMINI_API_KEY.
 )
 

@@ -324,7 +324,7 @@ export default function Warehouse() {
           </button>
           {result && result.columns.length > 0 && (
             <button className="btn btn-ghost" onClick={() => downloadCsv(result)} type="button">
-              ⬇ Export CSV
+              Export CSV
             </button>
           )}
           <span className="sql-meta">Ctrl+Enter to run</span>

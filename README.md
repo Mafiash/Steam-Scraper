@@ -108,7 +108,7 @@ zbudowania frontendu). Skrypt:
 3. uruchamia backend na :8000 (który serwuje też zbudowany frontend) i otwiera przeglądarkę.
 
 Klucz API: `.env` w katalogu głównym albo `backend/.env` — albo wklejony w aplikacji
-(ikona ⚙). Zamknięcie okna konsoli zatrzymuje aplikację. Testy:
+(przycisk Settings). Zamknięcie okna konsoli zatrzymuje aplikację. Testy:
 [run-tests.bat](run-tests.bat).
 
 ## Uruchomienie — bez Dockera (dev / dwa procesy)
@@ -145,7 +145,7 @@ Endpointy (wszystkie pod `/api`):
   fact_game), zostawia wymiary referencyjne (dim_date/dim_platform)
 - `GET /api/gemini-usage` — dzienny licznik wywołań Gemini vs. `GEMINI_DAILY_CALL_BUDGET`
 - `GET/POST/DELETE /api/settings/api-key` — klucz API do LLM ustawiany w aplikacji
-  (⚙ Settings) ma priorytet nad `GEMINI_API_KEY` z `.env`, bez restartu kontenera —
+  (przycisk Settings) ma priorytet nad `GEMINI_API_KEY` z `.env`, bez restartu kontenera —
   patrz [backend/app/api_key_store.py](backend/app/api_key_store.py); GET nigdy nie
   zwraca surowego klucza, tylko źródło (`override`/`env`/`none`) i zamaskowany podgląd
 
@@ -167,7 +167,7 @@ uruchomień), `PipelineRun` (wygenerowany kod + logi wykonania + podsumowanie ma
 pól od LLM), `Dashboard` (KPI, sygnały DSS, trend cen po roczniku, tabela z zawartością
 hurtowni — filtrowanie i sortowanie po kolumnach), `Warehouse` (diagram schematu
 gwiazdy z liczbą wierszy na żywo + konsola SQL tylko do odczytu z presetami, historią
-i eksportem CSV). W pasku nawigacji dodatkowo ⚙ Settings (klucz API do LLM) i przełącznik
+i eksportem CSV). W pasku nawigacji dodatkowo Settings (klucz API do LLM) i przełącznik
 trybu ciemnego.
 
 ## Dane wejściowe

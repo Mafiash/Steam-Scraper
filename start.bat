@@ -12,7 +12,7 @@ if errorlevel 1 (
 
 if not exist ".env" (
     echo Note: no .env file next to docker-compose.yml - Docker only reads that one.
-    echo You can also paste the API key in the app: gear icon, top-right.
+    echo You can also paste the API key in the app: Settings button, top-right.
     echo.
 )
 

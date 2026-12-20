@@ -16,14 +16,14 @@ const STORAGE_KEY = "steam-scraper:chat";
 const PREVIEW_ROWS = 8;
 
 const SUGGESTIONS: { title: string; prompt: string }[] = [
-  { title: "🎯 Find me a game", prompt: "Recommend me a game - ask me what I like first." },
-  { title: "🗡️ Games like Hades", prompt: "I loved Hades and Dead Cells. What should I play next? Budget around $15." },
-  { title: "💸 Best free games", prompt: "What are the best rated free-to-play games?" },
-  { title: "🐧 Linux RPGs under $10", prompt: "Show me great RPGs under $10 that run on Linux." },
-  { title: "📊 Best rated genres", prompt: "Which genres have the best reviews? Only count games with at least 100 reviews." },
-  { title: "📈 Prices over the years", prompt: "How has the average game price changed by release year?" },
-  { title: "🗂️ What's in the data?", prompt: "Give me an overview of what's in the database." },
-  { title: "🔎 Custom SQL question", prompt: "Which 10 games have the most positive reviews but cost more than $30?" },
+  { title: "Find me a game", prompt: "Recommend me a game - ask me what I like first." },
+  { title: "Games like Hades", prompt: "I loved Hades and Dead Cells. What should I play next? Budget around $15." },
+  { title: "Best free games", prompt: "What are the best rated free-to-play games?" },
+  { title: "Linux RPGs under $10", prompt: "Show me great RPGs under $10 that run on Linux." },
+  { title: "Best rated genres", prompt: "Which genres have the best reviews? Only count games with at least 100 reviews." },
+  { title: "Prices over the years", prompt: "How has the average game price changed by release year?" },
+  { title: "What's in the data?", prompt: "Give me an overview of what's in the database." },
+  { title: "Custom SQL question", prompt: "Which 10 games have the most positive reviews but cost more than $30?" },
 ];
 
 function newId(): string {
@@ -72,7 +72,7 @@ function StepCard({ step }: { step: ChatStep }) {
         <span className="chat-step-time">{Math.round(step.elapsed_ms)} ms</span>
       </div>
       {step.sql && <pre className="code-block chat-step-sql">{step.sql}</pre>}
-      {step.error && <div className="chat-step-message">⚠ {step.error}</div>}
+      {step.error && <div className="chat-step-message">{step.error}</div>}
       {step.columns.length > 0 && step.rows.length > 0 && (
         <>
           <div className="table-wrap chat-step-table">
@@ -119,7 +119,7 @@ function StepsPanel({ steps }: { steps: ChatStep[] }) {
   return (
     <details className="chat-steps">
       <summary>
-        🔧 {steps.length} action{steps.length === 1 ? "" : "s"} on the database
+        {steps.length} action{steps.length === 1 ? "" : "s"} on the database
         {failed > 0 && <span className="chat-steps-failed"> · {failed} retried</span>}
       </summary>
       {steps.map((step, i) => (
@@ -233,7 +233,6 @@ export default function Chat() {
         <div className="chat-messages">
           {empty && (
             <div className="chat-welcome">
-              <div className="chat-avatar chat-avatar-large">✦</div>
               <h2>What would you like to know?</h2>
               <p className="muted">
                 I can recommend games based on what you like, compare genres and prices, look up any game,
@@ -257,7 +256,6 @@ export default function Chat() {
               </div>
             ) : (
               <div key={m.id} className="chat-row chat-row-assistant">
-                <div className={`chat-avatar${m.error ? " chat-avatar-error" : ""}`}>{m.error ? "!" : "✦"}</div>
                 <div className="chat-assistant-body">
                   {m.steps && m.steps.length > 0 && <StepsPanel steps={m.steps} />}
                   {m.error ? (
@@ -281,7 +279,6 @@ export default function Chat() {
 
           {pending && (
             <div className="chat-row chat-row-assistant">
-              <div className="chat-avatar">✦</div>
               <div className="chat-bubble chat-bubble-assistant chat-typing">
                 <span className="chat-dot" />
                 <span className="chat-dot" />

@@ -40,7 +40,7 @@ You also need a Gemini API key, free at [aistudio.google.com](https://aistudio.g
 ode_modules`).
 
 Don't have a key yet, or want to change it later without editing `.env` and restarting?
-Click the **⚙ gear icon** in the top navbar once the app is open — see [Settings](#settings-api-key)
+Click the **Settings** button in the top navbar once the app is open — see [Settings](#settings-api-key)
 below.
 
 ## The pages
@@ -89,7 +89,7 @@ The warehouse's contents, once something has been loaded:
 - **Price & discount by release-year cohort** — a bar chart, since a single-snapshot
   import can't show a real time series (see the note on that page).
 - **The full table** — every game, filterable (name, prefix match) and sortable by any
-  column. Click a row for its price history chart. A **🗑 Clear database** button wipes
+  column. Click a row for its price history chart. A **Clear database** button wipes
   the loaded data (not the seeded reference tables) if you want to start over.
 
 ### 4. Warehouse
@@ -129,7 +129,7 @@ it runs several tools, and chatting never uses up the ETL budget.
 
 ### Settings (API key)
 
-Click **⚙** in the navbar. You can paste an API key here instead of (or in addition to)
+Click **Settings** in the navbar. You can paste an API key here instead of (or in addition to)
 the one in `.env` — a key set this way takes priority immediately, no restart needed.
 Useful for trying a different key without touching the `.env` file, or for a shared/demo
 deployment where editing `.env` isn't convenient. Clearing it reverts to `.env`. The key
@@ -163,7 +163,7 @@ cut a smaller sample first (e.g. the first few hundred rows) and upload that ins
   self-imposed daily call budget (`GEMINI_DAILY_CALL_BUDGET` in `.env`, default 200) is
   used up for the day — this is a safety net against a runaway loop burning your real
   quota, not Google's own limit. Check current usage via the badge in the navbar.
-- **"No API key configured."** Set one in `.env` (`GEMINI_API_KEY`) or via ⚙ Settings.
+- **"No API key configured."** Set one in `.env` (`GEMINI_API_KEY`) or via Settings.
 - **The app won't start / port 8000 already in use.** Something else is using that port,
   or a previous container is still running — check with `docker compose logs` and
   `docker compose down` if needed, then start again.

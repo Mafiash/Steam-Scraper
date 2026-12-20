@@ -148,8 +148,8 @@ function HelpModal({ onClose }: { onClose: () => void }) {
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2>Column guide</h2>
-          <button className="modal-close" onClick={onClose} aria-label="Close">
-            ✕
+          <button className="modal-close" onClick={onClose}>
+            Close
           </button>
         </div>
         <dl className="help-list">
@@ -189,8 +189,8 @@ function ConfirmClearModal({
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2>Clear database?</h2>
-          <button className="modal-close" onClick={onCancel} disabled={busy} aria-label="Close">
-            ✕
+          <button className="modal-close" onClick={onCancel} disabled={busy}>
+            Close
           </button>
         </div>
         <p className="muted">
@@ -342,7 +342,7 @@ export default function Dashboard() {
           disabled={!knowsAnyData}
           style={{ height: "fit-content", whiteSpace: "nowrap" }}
         >
-          🗑 Clear database
+          Clear database
         </button>
       </div>
 
@@ -532,7 +532,7 @@ export default function Dashboard() {
                   {tableLoading ? "Loading..." : `Showing ${rows.length} of ${total} row${total === 1 ? "" : "s"}`}
                 </span>
                 <button className="help-btn" onClick={() => setShowHelp(true)}>
-                  ❓ What do these columns mean?
+                  What do these columns mean?
                 </button>
               </div>
             </div>
