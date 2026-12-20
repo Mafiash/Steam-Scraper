@@ -309,20 +309,24 @@ def _find_exact_title(conn: sqlite3.Connection, title: str) -> sqlite3.Row | Non
     signs and edition suffixes may differ, but it must be the same game: unlike
     _find_games, a partial match ('Gothic' -> 'Gothic 3') is not good enough to vouch
     for a suggestion."""
-    core, normalized = _title_core(title), _normalize_title(title)
+    # Compared without spaces: the model sometimes glues words ("Witcher 3: WildHunt").
+    core, normalized = _title_core(title).replace(" ", ""), _normalize_title(title)
     # Narrow down by the longest word before normalizing names in Python.
     words = [w for w in re.findall(r"[^\W_]+", title) if not _EDITION_WORDS.fullmatch(w.lower())]
     words = [w for w in words if w.isascii()] or words or re.findall(r"[^\W_]+", title)
     if not words:
         return None
-    longest = max(words, key=len)
-    if len(longest) > 3:
-        longest = longest.removesuffix("s")  # "Baldurs" must still find "Baldur's"
-    names = {
-        game_sk: name for game_sk, name in conn.execute(
-            "SELECT game_sk, game_name FROM dim_game WHERE game_name LIKE ?", (f"%{longest}%",)
-        ) if _title_core(name or "") == core
-    }
+    names: dict[int, str] = {}
+    for word in sorted(set(words), key=len, reverse=True)[:4]:  # the longest may be misspelled
+        if len(word) > 3:
+            word = word.removesuffix("s")  # "Baldurs" must still find "Baldur's"
+        names = {
+            game_sk: name for game_sk, name in conn.execute(
+                "SELECT game_sk, game_name FROM dim_game WHERE REPLACE(game_name, ' ', '') LIKE ?", (f"%{word}%",)
+            ) if _title_core(name or "").replace(" ", "") == core
+        }
+        if names:
+            break
     if not names:
         return None
     exact = [sk for sk, name in names.items() if _normalize_title(name) == normalized]
@@ -336,6 +340,12 @@ def _find_exact_title(conn: sqlite3.Connection, title: str) -> sqlite3.Row | Non
           AND f.date_sk = (SELECT MAX(x.date_sk) FROM fact_game x WHERE x.game_sk = dg.game_sk)
         ORDER BY {_TOTAL_REVIEWS} DESC LIMIT 1""", sks)
     return rows[0] if rows else None
+
+
+def _find_named_game(conn: sqlite3.Connection, ref: str) -> sqlite3.Row | None:
+    """The single game a user (or the model on their behalf) refers to by name."""
+    found = _find_games(conn, ref, 1)
+    return found[0] if found else _find_exact_title(conn, ref)
 
 
 def _require_data(conn: sqlite3.Connection) -> None:
@@ -503,6 +513,7 @@ def recommend_games(
     min_price: Any = None,
     on_sale_only: Any = False,
     platforms: Any = None,
+    require_all_platforms: Any = False,
     min_review_score: Any = None,
     min_reviews: Any = None,
     release_year_from: Any = None,
@@ -532,18 +543,18 @@ def recommend_games(
     # Games the user likes (taste profile) and games to leave out (already played).
     liked_rows, not_found = [], []
     for ref in _str_list(liked_games):
-        found = _find_games(conn, ref, 1)
+        found = _find_named_game(conn, ref)
         if found:
-            liked_rows.append(found[0])
+            liked_rows.append(found)
         else:
             not_found.append(ref)
     excluded_sks = {r["game_sk"] for r in liked_rows}
     excluded_names = {(r["game_name"] or "").strip().lower() for r in liked_rows}
     for ref in _str_list(exclude_games):
-        found = _find_games(conn, ref, 1)
+        found = _find_named_game(conn, ref)
         if found:
-            excluded_sks.add(found[0]["game_sk"])
-            excluded_names.add((found[0]["game_name"] or "").strip().lower())
+            excluded_sks.add(found["game_sk"])
+            excluded_names.add((found["game_name"] or "").strip().lower())
         else:
             not_found.append(ref)
 
@@ -584,8 +595,12 @@ def recommend_games(
         column = platform_columns.get(platform.lower())
         if column is None:
             raise ToolError("platforms may only contain: windows, mac, linux.")
-        where.append(f"{column} = 1")
         required_platforms.append((platform, column.removeprefix("p.")))
+    # "I play on Windows and Mac" means the user owns both, so a game for either one is
+    # fine. Requiring both silently threw out every Windows-only game.
+    all_platforms = bool(require_all_platforms) and len(required_platforms) > 1
+    if required_platforms:
+        where.append("(" + (" AND " if all_platforms else " OR ").join(f"p.{c} = 1" for _, c in required_platforms) + ")")
 
     min_score = _opt_float(min_review_score, "min_review_score")
     if min_score is not None:
@@ -699,6 +714,7 @@ def recommend_games(
         "max_price": max_price_value, "min_price": min_price_value,
         "on_sale_only": bool(on_sale_only) or None,
         "platforms": _str_list(platforms) or None,
+        "must_run_on_all_platforms": True if all_platforms else None,
         "min_review_score": min_score, "min_reviews": review_floor,
         "release_years": [year_from, year_to] if (year_from or year_to) else None,
         "max_required_age": max_age, "sort_by": sort_by,
@@ -733,9 +749,9 @@ def recommend_games(
                 return f"below the minimum price (${price:.2f})"
             if on_sale_only and not summary["discount_pct"]:
                 return "not on sale"
-            for name, column in required_platforms:
-                if not row[column]:
-                    return f"does not run on {name}"
+            lacking = [name for name, column in required_platforms if not row[column]]
+            if lacking and (all_platforms or len(lacking) == len(required_platforms)):
+                return f"does not run on {' or '.join(lacking)}"
             if blocked := unwanted_names & set(summary["genres"]):
                 return f"excluded genre: {', '.join(sorted(blocked))}"
             if summary["total_reviews"] < review_floor:
@@ -786,6 +802,11 @@ def recommend_games(
                 f"{'; '.join(r['name'] for r in recommendations[:5]) or 'nothing matched'}. "
                 "(2) 'Suggested by Gemini, checked in the database': "
                 f"{'; '.join(g['name'] for g in passed[:5])}."
+            )
+        else:
+            data["how_to_present"] = (
+                "None of your own suggestions is left to show. Present only 'recommendations' as one list, "
+                "and do NOT write a heading for suggestions by Gemini."
             )
         ok = len(passed) + len(agreed)
         followup = ToolResult(
@@ -952,15 +973,22 @@ TOOLS: list[Tool] = [
             "exclude_genres": {"type": "array", "items": {"type": "string"},
                                "description": "Genres to leave out, e.g. ['Early Access', 'Free To Play']."},
             "liked_games": {"type": "array", "items": {"type": "string"},
-                            "description": "Games the user enjoys (names or app ids); results are ranked by "
-                                           "similarity to them and they are excluded from the results."},
+                            "description": "EVERY game the user said they like, anywhere in the conversation, by "
+                                           "official English title ('Wiedzmin 3' -> 'The Witcher 3: Wild "
+                                           "Hunt'). Results are ranked by similarity to them; without this "
+                                           "they are just generally popular games. Pass [] only if the user "
+                                           "named none. They are excluded from the results."},
             "exclude_games": {"type": "array", "items": {"type": "string"},
                               "description": "Games the user already owns/played or rejected."},
             "max_price": {"type": "number", "description": "Budget in USD (0 = free games only)."},
             "min_price": {"type": "number", "description": "Minimum price in USD."},
             "on_sale_only": {"type": "boolean", "description": "Only games with an active discount."},
             "platforms": {"type": "array", "items": {"type": "string", "enum": ["windows", "mac", "linux"]},
-                          "description": "Platforms the game must support (all of them)."},
+                          "description": "Platforms the user plays on. With several, a game that runs on ANY of "
+                                         "them matches: 'I play on Windows and Mac' -> ['windows', 'mac']."},
+            "require_all_platforms": {"type": "boolean",
+                                      "description": "true ONLY if the user says the game itself must run on every "
+                                                     "listed platform, e.g. to play it on both computers."},
             "min_review_score": {"type": "number", "description": "Minimum % positive reviews, e.g. 85."},
             "min_reviews": {"type": "integer",
                             "description": f"Minimum number of reviews (default {DEFAULT_MIN_REVIEWS})."},
@@ -984,7 +1012,7 @@ TOOLS: list[Tool] = [
                                               "relaxing'), theme or liked games. Pass [] only for factual "
                                               "rankings (cheapest, newest, top rated). Don't repeat games the "
                                               "user named."},
-        }, "required": ["ai_suggestions"]},
+        }, "required": ["liked_games", "ai_suggestions"]},
         run=recommend_games,
     ),
     Tool(
@@ -1028,9 +1056,10 @@ def execute(conn: sqlite3.Connection, name: str, args: dict[str, Any] | None) ->
         return None, f"Unknown tool '{name}'. Available: {', '.join(TOOLS_BY_NAME)}.", 0.0
     allowed = tool.parameters.get("properties", {})
     kwargs = {k: v for k, v in (args or {}).items() if k in allowed}
-    # ai_suggestions is declared required only so the model decides about it every time;
-    # a call without it is still perfectly usable.
-    missing = [k for k in tool.parameters.get("required", []) if k not in kwargs and k != "ai_suggestions"]
+    # These are declared required only so the model decides about them every time (it
+    # sometimes forgot the liked game); a call without them is still perfectly usable.
+    optional = {"liked_games", "ai_suggestions"}
+    missing = [k for k in tool.parameters.get("required", []) if k not in kwargs and k not in optional]
     try:
         if missing:
             raise ToolError(f"Missing required argument(s): {', '.join(missing)}.")

@@ -284,6 +284,7 @@ def test_ai_suggestion_with_weak_reviews_is_rejected_unless_the_user_allows_it(c
     ("Baldurs Gate", "Baldur's Gate: Enhanced Edition", True),
     ("Divinity: Original Sin 2 - Definitive Edition", "Divinity: Original Sin 2", True),
     ("Oblivion Game of the Year Edition", "Oblivion® Game of the Year Edition (2009)", True),
+    ("The Witcher 3: WildHunt", "The Witcher® 3: Wild Hunt", True),
     ("Gothic", "Gothic 3", False),
     ("Dark Souls", "Dark Souls III", False),
     ("!!!", "Gothic", False),
@@ -304,3 +305,27 @@ def test_chat_shows_the_suggestion_check_as_its_own_step(fake_gemini):
     result = agent.chat([{"role": "user", "content": "Like Dead Cells"}])
     assert [s["tool"] for s in result["steps"]] == ["recommend_games", "gemini_suggestions"]
     assert len(calls[1]["contents"][-1].parts) == 1  # still one response per function call
+
+
+def test_several_platforms_mean_any_of_them_unless_all_are_required(ro):
+    # "I play on Windows and Mac" used to drop every Windows-only game.
+    either = tools.recommend_games(ro, platforms=["mac", "windows"], limit=25, ai_suggestions=["Free Brawler"])
+    assert "Farm Sim" in _names(either) and "Hades" in _names(either)  # Windows-only and Windows+Mac
+    assert _checks(either)["Free Brawler"].startswith("Passed")
+
+    both = tools.recommend_games(ro, platforms=["mac", "windows"], require_all_platforms=True, limit=25,
+                                 ai_suggestions=["Free Brawler"])
+    assert "Farm Sim" not in _names(both) and "Hades" in _names(both)
+    assert _checks(both)["Free Brawler"] == "Rejected: does not run on mac"
+
+
+def test_no_heading_is_requested_when_no_suggestion_passed(ro):
+    result = tools.recommend_games(ro, platforms=["linux"], ai_suggestions=["Hades"])
+    assert _checks(result)["Hades"] == "Rejected: does not run on linux"
+    assert "do NOT write a heading" in result.data["how_to_present"]
+
+
+def test_liked_game_is_found_despite_a_missing_space(ro):
+    result = tools.recommend_games(ro, liked_games=["DeadCells"])
+    assert "games_not_found" not in result.data
+    assert "Dead Cells" not in _names(result) and result.data["criteria"]["liked_games_used"] == ["Dead Cells"]
