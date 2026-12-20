@@ -969,7 +969,11 @@ TOOLS: list[Tool] = [
             "max_required_age": {"type": "integer",
                                  "description": "Age rating ceiling, e.g. 12 for a child (0 = no rating)."},
             "sort_by": {"type": "string", "enum": list(_SORTS),
-                        "description": "best_match (default), review_score, popularity, hidden_gems "
+                        "description": "Leave at best_match (default) unless the user asks for a specific "
+                                       "order - also when they have no preferences ('just recommend "
+                                       "something'): it balances reviews and popularity. popularity ignores "
+                                       "review quality, so use it ONLY when they ask for the most popular / "
+                                       "most played games. Others: review_score, hidden_gems "
                                        "(great reviews, under 2,000 reviews), price_low, price_high, newest, "
                                        "biggest_discount, longest_playtime."},
             "limit": {"type": "integer", "description": f"How many games, 1-{MAX_RECOMMENDATIONS} (default 8)."},
