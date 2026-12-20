@@ -118,7 +118,10 @@ SQL yourself. Ask in plain English or Polish, for example:
 
 When you describe your taste, the answer has two lists:
 
-- **Based on your data** - ranked by the app's own formula from the database.
+- **Based on your data** - the app's own formula ranks the database and keeps the best 30;
+  Gemini then judges which of them really feel like what you asked for (setting, style,
+  gameplay), because the data only knows broad genres: The Witcher 3 and Persona 5 are
+  both just "RPG". The verdict and reason for each game are shown under the actions.
 - **Suggested by Gemini, checked in the database** - games Gemini proposes from its own
   knowledge, which covers things the data has no field for ("fantasy", "good story",
   "relaxing"). Each one must exist in the database, fit your budget, platform and other

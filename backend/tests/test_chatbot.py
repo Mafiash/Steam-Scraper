@@ -237,7 +237,8 @@ def test_chat_drops_a_leading_assistant_greeting():
 
 
 def _checks(result):
-    return {row[0]: row[1] for row in result.followup.rows}
+    step = next(f for f in result.followups if f.name == "gemini_suggestions")
+    return {row[0]: row[1] for row in step.rows}
 
 
 def test_ai_suggestions_are_checked_against_the_data_and_the_users_limits(ro):
@@ -258,14 +259,16 @@ def test_ai_suggestions_are_checked_against_the_data_and_the_users_limits(ro):
 
 def test_ai_suggestion_already_in_the_database_list_is_marked_as_agreement(ro):
     result = tools.recommend_games(ro, genres=["RPG"], ai_suggestions=["hades"])
-    assert result.data["gemini_suggestions"]["also_in_database_list"] == ["Hades"]
-    assert result.data["gemini_suggestions"]["passed"] == []
+    # It stays in the model's own list too, so the answer never claims an agreement the
+    # user can't see.
+    assert [(g["name"], g["also_in_database_list"]) for g in result.data["gemini_suggestions"]["passed"]] == [("Hades", True)]
+    assert "Hades (say it is also in the first list)" in result.data["how_to_present"]
     assert next(r for r in result.data["recommendations"] if r["name"] == "Hades")["also_suggested_by_gemini"]
 
 
 def test_ai_suggestions_do_not_change_the_database_ranking(ro):
     plain = tools.recommend_games(ro, liked_games=["Hades"])
-    assert plain.followup is None and "gemini_suggestions" not in plain.data
+    assert plain.followups == [] and "gemini_suggestions" not in plain.data
     assert _names(plain) == _names(tools.recommend_games(ro, liked_games=["Hades"], ai_suggestions=["Free Brawler"]))
 
 
@@ -300,11 +303,14 @@ def test_suggested_titles_must_be_the_same_game_not_a_partial_match(conn, sugges
 def test_chat_shows_the_suggestion_check_as_its_own_step(fake_gemini):
     calls = fake_gemini([
         _function_call_response("recommend_games", {"liked_games": ["Dead Cells"], "ai_suggestions": ["Farm Sim", "Nope"]}),
+        _text_response('{"games": [{"id": 1, "fit": "no", "reason": "other"}, {"id": 2, "fit": "strong", "reason": "fast combat"}]}'),
         _text_response("Two lists."),
     ])
     result = agent.chat([{"role": "user", "content": "Like Dead Cells"}])
-    assert [s["tool"] for s in result["steps"]] == ["recommend_games", "gemini_suggestions"]
-    assert len(calls[1]["contents"][-1].parts) == 1  # still one response per function call
+    assert "- Like Dead Cells" in "".join(calls[1]["contents"])  # the judge sees what the user wrote
+    assert [s["tool"] for s in result["steps"]] == ["recommend_games", "gemini_fit_check", "gemini_suggestions"]
+    assert [r[1] for r in result["steps"][1]["rows"]][0] == "Fits"
+    assert len(calls[2]["contents"][-1].parts) == 1  # still one response per function call
 
 
 def test_several_platforms_mean_any_of_them_unless_all_are_required(ro):
@@ -329,3 +335,48 @@ def test_liked_game_is_found_despite_a_missing_space(ro):
     result = tools.recommend_games(ro, liked_games=["DeadCells"])
     assert "games_not_found" not in result.data
     assert "Dead Cells" not in _names(result) and result.data["criteria"]["liked_games_used"] == ["Dead Cells"]
+
+
+def test_judged_games_replace_the_formulas_order(ro):
+    def judge(candidates):
+        assert "Hades" not in [g["name"] for g in candidates]
+        return {g["app_id"]: {"Free Brawler": ("strong", "fast fights"), "Farm Sim": ("partly", "long game")}.get(
+            g["name"], ("no", "different")) for g in candidates}
+
+    result = tools.recommend_games(ro, liked_games=["Hades"], judge=judge)
+    assert _names(result) == ["Free Brawler", "Farm Sim"]  # strong first, partial fits only fill up
+    assert result.data["recommendations"][0]["why"][0] == "fast fights"
+    check = result.followups[0]
+    assert check.name == "gemini_fit_check" and ["Dead Cells", "Does not fit", "different", "Action, Indie"] in check.rows
+    assert "Dead Cells" in [r[0] for r in result.rows]  # the first entry still shows the formula's ranking
+
+
+def test_partial_fits_are_left_out_when_enough_games_really_fit(ro):
+    strong = {"Dead Cells", "Rogue Legacy", "Free Brawler"}
+    judge = lambda c: {g["app_id"]: ("strong" if g["name"] in strong else "partly", "x") for g in c}
+    assert set(_names(tools.recommend_games(ro, liked_games=["Hades"], judge=judge))) == strong
+
+
+@pytest.mark.parametrize("verdict", [None, "none fit"])
+def test_formula_order_is_used_when_the_judge_fails_or_accepts_nothing(ro, verdict):
+    judge = (lambda c: None) if verdict is None else (lambda c: {g["app_id"]: ("no", "x") for g in c})
+    assert _names(tools.recommend_games(ro, liked_games=["Hades"], judge=judge)) == _names(
+        tools.recommend_games(ro, liked_games=["Hades"]))
+
+
+def test_factual_rankings_are_not_judged(ro):
+    def judge(candidates):
+        raise AssertionError("must not be called")
+    tools.recommend_games(ro, genres=["RPG"], judge=judge)
+    tools.recommend_games(ro, liked_games=["Hades"], sort_by="price_low", judge=judge)
+
+
+@pytest.mark.parametrize("answer", ["not json", '{"games": []}', '{"games": [{"id": 99, "fit": "strong", "reason": ""}]}'])
+def test_chat_survives_a_broken_judge_answer(fake_gemini, answer):
+    fake_gemini([
+        _function_call_response("recommend_games", {"liked_games": ["Hades"]}),
+        _text_response(answer),
+        _text_response("Here you go."),
+    ])
+    result = agent.chat([{"role": "user", "content": "Like Hades"}])
+    assert result["reply"] == "Here you go." and [s["tool"] for s in result["steps"]] == ["recommend_games"]

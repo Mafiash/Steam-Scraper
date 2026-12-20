@@ -30,6 +30,18 @@ MAX_AI_SUGGESTIONS = 10
 # Games the model proposes from its own knowledge skip the ranking formula, so they need
 # a quality bar of their own: 70% positive is where Steam's "Mostly Positive" starts.
 AI_SUGGESTION_MIN_SCORE = 70
+# How many of the formula's best games the model judges for real similarity, and how many
+# the database list shows when the answer has two lists.
+JUDGED_CANDIDATES = 30
+LIST_SIZE = 5
+# Games that only partly fit are added just to reach this many - a short list of good
+# matches beats a full one with fillers.
+MIN_JUDGED_LIST = 3
+
+# Judges how well games fit the user's taste: gets the candidates, returns
+# {app_id: (fit, reason)} with fit one of "strong" / "partly" / "no" - or None if it
+# couldn't, in which case the formula's order is used as it is.
+FitJudge = Callable[[list[dict[str, Any]]], "dict[str, tuple[str, str]] | None"]
 
 # Steam files non-game software under "genres" too. Left out of recommendations unless
 # the user explicitly asks for one of them.
@@ -74,8 +86,9 @@ class ToolResult:
     rows: list[list[Any]] = field(default_factory=list)
     row_count: int = 0
     sql: str | None = None
-    # A second thing the same call did, shown as its own entry in the UI.
-    followup: ToolResult | None = None
+    # Further things the same call did, each shown as its own entry in the UI.
+    followups: list[ToolResult] = field(default_factory=list)
+    name: str = ""
     elapsed_ms: float = 0
 
 
@@ -522,6 +535,7 @@ def recommend_games(
     sort_by: Any = "best_match",
     limit: Any = 8,
     ai_suggestions: Any = None,
+    judge: FitJudge | None = None,
 ) -> ToolResult:
     _require_data(conn)
     sort_by = str(sort_by or "best_match")
@@ -681,7 +695,11 @@ def recommend_games(
         }[sort_by]
         scored.append((sort_key, match, sim, row))
     scored.sort(key=lambda item: item[0], reverse=True)
-    top = _unique_by_name(scored, limit, skip_names=excluded_names)
+    suggested = _str_list(ai_suggestions)[:MAX_AI_SUGGESTIONS]
+    # Broad genres make very different games look identical (The Witcher 3 and Persona 5
+    # are both just "RPG"), so for a taste the formula only shortlists and the model judges.
+    judging = judge is not None and sort_by == "best_match" and bool(liked_rows or suggested)
+    top = _unique_by_name(scored, max(limit, JUDGED_CANDIDATES) if judging else limit, skip_names=excluded_names)
 
     genres_by_game = _genres_by_game(conn, [row["game_sk"] for *_, row in top])
     liked_names = [r["game_name"] for r in liked_rows]
@@ -705,6 +723,35 @@ def recommend_games(
         summary["match_score"] = round(match * 100)
         summary["why"] = why
         recommendations.append(summary)
+
+    shortlist, followups = recommendations, []
+    if judging and shortlist:
+        started = time.monotonic()
+        verdicts = judge(shortlist)
+        if verdicts:
+            by_fit: dict[str, list[dict[str, Any]]] = {"strong": [], "partly": [], "no": []}
+            rows = []
+            for game in shortlist:
+                fit, reason = verdicts.get(game["app_id"], ("no", "not judged"))
+                by_fit[fit].append(game)
+                if reason and fit != "no":
+                    game["why"].insert(0, reason)
+                rows.append([game["name"], {"strong": "Fits", "partly": "Partly fits", "no": "Does not fit"}[fit],
+                             reason, ", ".join(game["genres"])])
+            # Partial fits only fill up a short list.
+            missing = max(0, min(MIN_JUDGED_LIST, limit) - len(by_fit["strong"]))
+            recommendations = by_fit["strong"] + by_fit["partly"][:missing]
+            rows.sort(key=lambda r: ("Fits", "Partly fits", "Does not fit").index(r[1]))
+            followups.append(ToolResult(
+                data={}, name="gemini_fit_check",
+                label=f"Gemini judged the top {len(shortlist)}: {len(by_fit['strong'])} fit, "
+                      f"{len(by_fit['partly'])} partly, {len(by_fit['no'])} do not",
+                columns=["Game", "Verdict", "Reason", "Genres"], rows=rows, row_count=len(rows),
+                elapsed_ms=(time.monotonic() - started) * 1000,
+            ))
+        if not recommendations or not verdicts:
+            recommendations = shortlist
+    recommendations = recommendations[:limit]
 
     criteria = {
         "genres": sorted(wanted_names) or None,
@@ -731,13 +778,11 @@ def recommend_games(
     # Games the model proposed from its own knowledge: same limits as above, checked one
     # by one. Only the genre filter is left out - suggestions exist to cover themes
     # ("fantasy", "story-driven") that the data's broad genres can't express.
-    followup = None
-    suggested = _str_list(ai_suggestions)[:MAX_AI_SUGGESTIONS]
     if suggested:
         started = time.monotonic()
         score_floor = AI_SUGGESTION_MIN_SCORE if min_score is None else min_score
         unwanted_names = {sk_to_name[sk] for sk in unwanted_sks}
-        by_app_id = {r["app_id"]: r for r in recommendations}
+        by_app_id = {r["app_id"]: r for r in recommendations[:LIST_SIZE]}
 
         def rejection(row: sqlite3.Row, summary: dict[str, Any]) -> str | None:
             price, year = summary["price_usd"] or 0, int((summary["release_date"] or "0")[:4])
@@ -766,7 +811,7 @@ def recommend_games(
                 return f"age rating {summary['required_age']}+"
             return None
 
-        passed, agreed, rejected, rows, seen = [], [], [], [], set()
+        passed, rejected, rows, seen = [], [], [], set()
         for title in suggested:
             row = _find_exact_title(conn, title)
             if row is None:
@@ -779,7 +824,8 @@ def recommend_games(
             summary = _game_summary(row, _genres_by_game(conn, [row["game_sk"]]).get(row["game_sk"]))
             if row["app_id"] in by_app_id:
                 by_app_id[row["app_id"]]["also_suggested_by_gemini"] = True
-                agreed.append(summary["name"])
+                summary["also_in_database_list"] = True
+                passed.append(summary)
                 verdict = "Passed: also in the database list"
             elif reason := rejection(row, summary):
                 rejected.append({"name": summary["name"], "reason": reason})
@@ -790,42 +836,48 @@ def recommend_games(
             table_row = _game_table_row(summary)
             rows.append([table_row[0], verdict, *table_row[1:]])
         data["gemini_suggestions"] = {
-            "passed": passed, "also_in_database_list": agreed, "rejected": rejected,
+            "passed": passed, "rejected": rejected,
         }
         # Said here, next to the data, because the lite model sometimes dropped the first
         # list when only the system prompt asked for both.
         if passed:
+            data["recommendations"] = recommendations = recommendations[:LIST_SIZE]
+            shown = [g["name"] + (" (say it is also in the first list)" if g.get("also_in_database_list") else "")
+                     for g in passed[:LIST_SIZE + 1]]
             data["how_to_present"] = (
                 "Your answer MUST contain BOTH lists, in this order, each under its own ### heading "
                 "translated into the user's language, with exactly these games and a one-line reason for "
                 "every game. (1) 'Based on your data': "
-                f"{'; '.join(r['name'] for r in recommendations[:5]) or 'nothing matched'}. "
+                f"{'; '.join(r['name'] for r in recommendations) or 'nothing matched'}. "
                 "(2) 'Suggested by Gemini, checked in the database': "
-                f"{'; '.join(g['name'] for g in passed[:5])}."
+                f"{'; '.join(shown)}."
             )
         else:
             data["how_to_present"] = (
                 "None of your own suggestions is left to show. Present only 'recommendations' as one list, "
                 "and do NOT write a heading for suggestions by Gemini."
             )
-        ok = len(passed) + len(agreed)
-        followup = ToolResult(
-            data={}, label=f"Checked {len(rows)} games suggested by Gemini: {ok} passed, {len(rejected)} rejected",
+        followups.append(ToolResult(
+            data={}, name="gemini_suggestions",
+            label=f"Checked {len(rows)} games suggested by Gemini: {len(passed)} passed, {len(rejected)} rejected",
             columns=["Suggested game", "Check", *_GAME_TABLE_COLUMNS[1:]], rows=rows, row_count=len(rows),
             elapsed_ms=(time.monotonic() - started) * 1000,
-        )
+        ))
 
     if not recommendations:
         data["note"] = "No game matches all these filters - suggest relaxing one (budget, genres, review floor, years)."
 
-    label = f"Recommended {len(recommendations)} of {len(candidates):,} matching games"
+    # When the model judged a shortlist, this entry shows what the formula alone ranked.
+    ranked = shortlist if any(f.name == "gemini_fit_check" for f in followups) else recommendations
+    label = (f"Recommended {len(ranked)} of {len(candidates):,} matching games" if ranked is recommendations
+             else f"Ranked {len(candidates):,} matching games, kept the top {len(ranked)}")
     if liked_names:
         label += f" (like {', '.join(liked_names)})"
     return ToolResult(
         data=data, label=label,
         columns=["Game", "Match", *_GAME_TABLE_COLUMNS[1:]],
-        rows=[[r["name"], f"{r['match_score']}", *_game_table_row(r)[1:]] for r in recommendations],
-        row_count=len(recommendations), followup=followup,
+        rows=[[r["name"], f"{r['match_score']}", *_game_table_row(r)[1:]] for r in ranked],
+        row_count=len(ranked), followups=followups,
     )
 
 
@@ -1046,7 +1098,9 @@ TOOLS: list[Tool] = [
 TOOLS_BY_NAME = {tool.name: tool for tool in TOOLS}
 
 
-def execute(conn: sqlite3.Connection, name: str, args: dict[str, Any] | None) -> tuple[ToolResult | None, str | None, float]:
+def execute(
+    conn: sqlite3.Connection, name: str, args: dict[str, Any] | None, judge: FitJudge | None = None,
+) -> tuple[ToolResult | None, str | None, float]:
     """Runs one tool call. Returns (result, error message, elapsed ms). Unknown
     arguments are dropped rather than failing the call - the model occasionally adds
     a harmless extra key."""
@@ -1063,6 +1117,8 @@ def execute(conn: sqlite3.Connection, name: str, args: dict[str, Any] | None) ->
     try:
         if missing:
             raise ToolError(f"Missing required argument(s): {', '.join(missing)}.")
+        if tool.run is recommend_games:
+            kwargs["judge"] = judge
         result = tool.run(conn, **kwargs)
         return result, None, (time.monotonic() - started) * 1000
     except ToolError as exc:

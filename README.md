@@ -261,7 +261,9 @@ statystyki i w razie potrzeby pisze własny SQL. Narzędzia modelu (`tools.py`):
 `recommend_games` (ranking: dolna granica przedziału Wilsona dla odsetka pozytywnych
 recenzji + popularność + podobieństwo gatunków do lubianych gier, ważone IDF),
 `aggregate_stats`, `search_games`, `get_game_details`, `get_database_overview`,
-`list_genres` i `run_sql`. Rekomendacje są hybrydowe: obok rankingu z danych Gemini
+`list_genres` i `run_sql`. Rekomendacje są hybrydowe: formuła
+wybiera 30 najlepszych gier z bazy, a Gemini ocenia, które naprawdę pasują do gustu
+(klimat, styl, rozgrywka), bo dane znają tylko ogólne gatunki. Ponadto Gemini
 proponuje gry z własnej wiedzy (parametr `ai_suggestions`), a kod sprawdza każdą z nich
 w bazie (istnienie, budżet, platforma, recenzje) i odrzuca niepasujące - w UI widać też
 odrzucone wraz z powodem. Rozmowę można zapisać jako PNG. Wszystko działa na połączeniu tylko do odczytu

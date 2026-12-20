@@ -9,6 +9,7 @@ to force an answer out of what it already has.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 from datetime import date
@@ -90,11 +91,11 @@ score with review count, release year, then one short line on why it fits.
   * Without ai_suggestions: one list of 5-8 games from "recommendations".
   * With ai_suggestions: two lists, each under a ### heading in the user's language. First "Based on \
 your data": 5 games from "recommendations" in the order given. Then "Suggested by Gemini, checked in \
-the database": up to 5 games from gemini_suggestions.passed. Never mix the lists and never recommend a \
-rejected game. If also_in_database_list is not empty, say in one sentence that both sources agree on \
-those games. If nothing passed, leave the second list out and say so briefly.
-  * For the first list take the reason from the tool's "why" and name only the shared genres it lists - \
-don't add others. For the second list the reason may come from your own knowledge.
+the database": the games from gemini_suggestions.passed; a game with also_in_database_list is in both \
+lists, note that next to it. Never recommend a rejected game. If nothing passed, leave the second list \
+out and say so briefly.
+  * For the first list take the reason from the tool's "why" (its first entry says how the game fits) and \
+name only the shared genres it lists - don't add others. For the second list the reason may come from your own knowledge.
 - End with one short follow-up offer (cheaper options, more like a pick, a different genre...).
 - Review scores based on fewer than ~50 reviews are unreliable; mention it when relevant.
 
@@ -184,6 +185,78 @@ def _json_safe(value: Any) -> Any:
     return str(value)
 
 
+_JUDGE_PROMPT = """A user wants game recommendations. A formula that only knows broad genres produced the \
+candidates below, so many have the right genre but a completely different feel. Judge each one from your \
+knowledge of the game: would someone with THIS taste see it as similar to what they like or asked for?
+
+Compare setting and theme, tone, visual style, player perspective and gameplay. Being the same broad genre \
+is not enough: after a realistic open-world dark-fantasy action RPG, a turn-based anime high-school RPG or a \
+pixel-art comedy does not fit, even if it is excellent.
+
+fit:
+- "strong": clearly similar in most of these points
+- "partly": similar in some important points
+- "no": different, unknown to you, or a second edition of a game you already accepted
+reason: at most 10 words, in English, specific to that game. Return one entry for every candidate id.
+If the user described no taste at all, return "strong" for all.
+
+What the user wrote, oldest first:
+{wishes}
+
+Candidates (id | name | genres | year):
+{candidates}
+"""
+
+_JUDGE_SCHEMA = {
+    "type": "object",
+    "properties": {"games": {"type": "array", "items": {
+        "type": "object",
+        "properties": {
+            "id": {"type": "integer"},
+            "fit": {"type": "string", "enum": ["strong", "partly", "no"]},
+            "reason": {"type": "string"},
+        },
+        "required": ["id", "fit", "reason"],
+    }}},
+    "required": ["games"],
+}
+
+
+def _fit_judge(messages: list[dict[str, Any]], models: list[str]) -> tools.FitJudge:
+    """The tools.FitJudge for this conversation: one extra Gemini call that decides which
+    of the formula's candidates really match the user's taste. It can only judge games it
+    is given, so it can't add any. If it fails for any reason, recommendations fall back
+    to the formula's own order instead of failing the answer."""
+    wishes = "\n".join(
+        f"- {str(m.get('content') or '').strip()[:500]}" for m in messages if m.get("role") == "user"
+    )
+
+    def judge(candidates: list[dict[str, Any]]) -> dict[str, tuple[str, str]] | None:
+        listing = "\n".join(
+            f"{i} | {g['name']} | {', '.join(g['genres'])} | {(g['release_date'] or '')[:4]}"
+            for i, g in enumerate(candidates, 1)
+        )
+        try:
+            quota_guard.check_and_reserve_chat()
+            response, _ = llm_etl_generator.call_gemini(
+                _JUDGE_PROMPT.format(wishes=wishes, candidates=listing), models,
+                genai_types.GenerateContentConfig(
+                    response_mime_type="application/json", response_json_schema=_JUDGE_SCHEMA, temperature=0,
+                ),
+            )
+            verdicts = {
+                candidates[entry["id"] - 1]["app_id"]: (entry["fit"], str(entry["reason"]).strip())
+                for entry in json.loads(_response_text(response))["games"]
+                if 1 <= entry["id"] <= len(candidates) and entry["fit"] in ("strong", "partly", "no")
+            }
+            return verdicts or None
+        except Exception as exc:
+            logger.warning("Fit check skipped, using the formula's order: %s: %s", type(exc).__name__, exc)
+            return None
+
+    return judge
+
+
 def chat(messages: list[dict[str, Any]]) -> dict[str, Any]:
     """Answers the last user message. Returns {"reply", "steps", "model"}: steps is
     every tool call made, for the UI to show what was actually done."""
@@ -191,6 +264,8 @@ def chat(messages: list[dict[str, Any]]) -> dict[str, Any]:
     models = [CHAT_MODEL] + ([CHAT_FALLBACK_MODEL] if CHAT_FALLBACK_MODEL and CHAT_FALLBACK_MODEL != CHAT_MODEL else [])
     steps: list[dict[str, Any]] = []
     used_model = CHAT_MODEL
+
+    judge = _fit_judge(messages, models)
 
     conn = db.get_readonly_connection()
     try:
@@ -211,7 +286,7 @@ def chat(messages: list[dict[str, Any]]) -> dict[str, Any]:
             response_parts = []
             for call in calls:
                 args = _json_safe(dict(call.args or {}))
-                result, error, elapsed_ms = tools.execute(conn, call.name, args)
+                result, error, elapsed_ms = tools.execute(conn, call.name, args, judge)
                 logger.info("Chat tool %s(%s) -> %s in %.0fms", call.name, args, "error" if error else "ok", elapsed_ms)
                 steps.append({
                     "tool": call.name,
@@ -222,12 +297,11 @@ def chat(messages: list[dict[str, Any]]) -> dict[str, Any]:
                     "rows": _json_safe(result.rows) if result else [],
                     "row_count": result.row_count if result else 0,
                     "error": error,
-                    "elapsed_ms": round(elapsed_ms - (result.followup.elapsed_ms if result and result.followup else 0), 1),
+                    "elapsed_ms": round(elapsed_ms - sum(f.elapsed_ms for f in (result.followups if result else [])), 1),
                 })
-                if result and result.followup:
-                    extra = result.followup
+                for extra in result.followups if result else []:
                     steps.append({
-                        "tool": "gemini_suggestions", "label": extra.label, "args": {}, "sql": None,
+                        "tool": extra.name, "label": extra.label, "args": {}, "sql": None,
                         "columns": extra.columns, "rows": _json_safe(extra.rows), "row_count": extra.row_count,
                         "error": None, "elapsed_ms": round(extra.elapsed_ms, 1),
                     })
