@@ -13,8 +13,10 @@ ask most. run_sql stays available for everything else.
 from __future__ import annotations
 
 import math
+import re
 import sqlite3
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -24,6 +26,10 @@ MODEL_ROW_LIMIT = 40   # rows of any one result handed back to the model
 UI_ROW_LIMIT = 200     # rows of any one result shown in the chat UI
 MAX_RECOMMENDATIONS = 25
 DEFAULT_MIN_REVIEWS = 20
+MAX_AI_SUGGESTIONS = 10
+# Games the model proposes from its own knowledge skip the ranking formula, so they need
+# a quality bar of their own: 70% positive is where Steam's "Mostly Positive" starts.
+AI_SUGGESTION_MIN_SCORE = 70
 
 # Steam files non-game software under "genres" too. Left out of recommendations unless
 # the user explicitly asks for one of them.
@@ -68,6 +74,9 @@ class ToolResult:
     rows: list[list[Any]] = field(default_factory=list)
     row_count: int = 0
     sql: str | None = None
+    # A second thing the same call did, shown as its own entry in the UI.
+    followup: ToolResult | None = None
+    elapsed_ms: float = 0
 
 
 @dataclass(frozen=True)
@@ -275,6 +284,60 @@ def _find_games(conn: sqlite3.Connection, ref: str, limit: int) -> list[sqlite3.
     )
 
 
+_EDITION_WORDS = re.compile(
+    r"\b(?:game of the year|goty|definitive|complete|enhanced|ultimate|special|remastered|deluxe|gold|"
+    r"legendary|anniversary|final cut|directors cut|edition|the)\b"
+)
+
+
+def _normalize_title(title: str) -> str:
+    """'The Witcher® 3: Wild Hunt' -> 'the witcher 3 wild hunt'."""
+    text = re.sub(r"[™®©'’`]", "", title)
+    text = re.sub(r"\((?:19|20)\d\d\)", " ", text)
+    text = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    return " ".join(re.sub(r"[\W_]+", " ", text.lower()).split())
+
+
+def _title_core(title: str) -> str:
+    """The normalized title without edition words, so 'Skyrim' editions compare equal."""
+    normalized = _normalize_title(title)
+    return " ".join(_EDITION_WORDS.sub(" ", normalized).split()) or normalized
+
+
+def _find_exact_title(conn: sqlite3.Connection, title: str) -> sqlite3.Row | None:
+    """The catalogue entry for a title the model wrote from memory. Punctuation, trademark
+    signs and edition suffixes may differ, but it must be the same game: unlike
+    _find_games, a partial match ('Gothic' -> 'Gothic 3') is not good enough to vouch
+    for a suggestion."""
+    core, normalized = _title_core(title), _normalize_title(title)
+    # Narrow down by the longest word before normalizing names in Python.
+    words = [w for w in re.findall(r"[^\W_]+", title) if not _EDITION_WORDS.fullmatch(w.lower())]
+    words = [w for w in words if w.isascii()] or words or re.findall(r"[^\W_]+", title)
+    if not words:
+        return None
+    longest = max(words, key=len)
+    if len(longest) > 3:
+        longest = longest.removesuffix("s")  # "Baldurs" must still find "Baldur's"
+    names = {
+        game_sk: name for game_sk, name in conn.execute(
+            "SELECT game_sk, game_name FROM dim_game WHERE game_name LIKE ?", (f"%{longest}%",)
+        ) if _title_core(name or "") == core
+    }
+    if not names:
+        return None
+    exact = [sk for sk, name in names.items() if _normalize_title(name) == normalized]
+    sks = (exact or list(names))[:900]
+    # Same "latest snapshot" rule as _LATEST_FACTS, but looked up per game: that one
+    # aggregates the whole fact table, which is slow to repeat for every suggestion.
+    rows = _rows(conn, f"""SELECT {_GAME_COLUMNS}
+        FROM dim_game dg JOIN fact_game f ON f.game_sk = dg.game_sk
+        JOIN dim_platform p ON p.platform_sk = f.platform_sk
+        WHERE dg.game_sk IN ({','.join('?' * len(sks))})
+          AND f.date_sk = (SELECT MAX(x.date_sk) FROM fact_game x WHERE x.game_sk = dg.game_sk)
+        ORDER BY {_TOTAL_REVIEWS} DESC LIMIT 1""", sks)
+    return rows[0] if rows else None
+
+
 def _require_data(conn: sqlite3.Connection) -> None:
     if conn.execute("SELECT EXISTS (SELECT 1 FROM fact_game)").fetchone()[0] == 0:
         raise ToolError(
@@ -447,6 +510,7 @@ def recommend_games(
     max_required_age: Any = None,
     sort_by: Any = "best_match",
     limit: Any = 8,
+    ai_suggestions: Any = None,
 ) -> ToolResult:
     _require_data(conn)
     sort_by = str(sort_by or "best_match")
@@ -513,6 +577,7 @@ def recommend_games(
     if on_sale_only:
         where.append("f.discount_pct > 0")
 
+    required_platforms = []
     platform_columns = {"windows": "p.supports_windows", "mac": "p.supports_mac", "macos": "p.supports_mac",
                         "linux": "p.supports_linux", "steamos": "p.supports_linux"}
     for platform in _str_list(platforms):
@@ -520,6 +585,7 @@ def recommend_games(
         if column is None:
             raise ToolError("platforms may only contain: windows, mac, linux.")
         where.append(f"{column} = 1")
+        required_platforms.append((platform, column.removeprefix("p.")))
 
     min_score = _opt_float(min_review_score, "min_review_score")
     if min_score is not None:
@@ -645,6 +711,89 @@ def recommend_games(
     }
     if not_found:
         data["games_not_found"] = not_found
+
+    # Games the model proposed from its own knowledge: same limits as above, checked one
+    # by one. Only the genre filter is left out - suggestions exist to cover themes
+    # ("fantasy", "story-driven") that the data's broad genres can't express.
+    followup = None
+    suggested = _str_list(ai_suggestions)[:MAX_AI_SUGGESTIONS]
+    if suggested:
+        started = time.monotonic()
+        score_floor = AI_SUGGESTION_MIN_SCORE if min_score is None else min_score
+        unwanted_names = {sk_to_name[sk] for sk in unwanted_sks}
+        by_app_id = {r["app_id"]: r for r in recommendations}
+
+        def rejection(row: sqlite3.Row, summary: dict[str, Any]) -> str | None:
+            price, year = summary["price_usd"] or 0, int((summary["release_date"] or "0")[:4])
+            if row["game_sk"] in excluded_sks or (summary["name"] or "").strip().lower() in excluded_names:
+                return "already liked, owned or ruled out"
+            if max_price_value is not None and price > max_price_value:
+                return f"over budget (${price:.2f})"
+            if min_price_value is not None and price < min_price_value:
+                return f"below the minimum price (${price:.2f})"
+            if on_sale_only and not summary["discount_pct"]:
+                return "not on sale"
+            for name, column in required_platforms:
+                if not row[column]:
+                    return f"does not run on {name}"
+            if blocked := unwanted_names & set(summary["genres"]):
+                return f"excluded genre: {', '.join(sorted(blocked))}"
+            if summary["total_reviews"] < review_floor:
+                return f"too few reviews ({summary['total_reviews']})"
+            if sort_by == "hidden_gems" and summary["total_reviews"] > 2000:
+                return "too well known for a hidden gem"
+            if (summary["review_score_pct"] or 0) < score_floor:
+                return f"reviews too low ({summary['review_score_pct']:.0f}%)"
+            if (year_from is not None and year < year_from) or (year_to is not None and year > year_to):
+                return f"released in {year}"
+            if max_age is not None and (summary["required_age"] or 0) > max_age:
+                return f"age rating {summary['required_age']}+"
+            return None
+
+        passed, agreed, rejected, rows, seen = [], [], [], [], set()
+        for title in suggested:
+            row = _find_exact_title(conn, title)
+            if row is None:
+                rejected.append({"name": title, "reason": "not in the database"})
+                rows.append([title, "Rejected: not in the database", "", "", "", ""])
+                continue
+            if row["game_sk"] in seen:
+                continue
+            seen.add(row["game_sk"])
+            summary = _game_summary(row, _genres_by_game(conn, [row["game_sk"]]).get(row["game_sk"]))
+            if row["app_id"] in by_app_id:
+                by_app_id[row["app_id"]]["also_suggested_by_gemini"] = True
+                agreed.append(summary["name"])
+                verdict = "Passed: also in the database list"
+            elif reason := rejection(row, summary):
+                rejected.append({"name": summary["name"], "reason": reason})
+                verdict = f"Rejected: {reason}"
+            else:
+                passed.append(summary)
+                verdict = "Passed"
+            table_row = _game_table_row(summary)
+            rows.append([table_row[0], verdict, *table_row[1:]])
+        data["gemini_suggestions"] = {
+            "passed": passed, "also_in_database_list": agreed, "rejected": rejected,
+        }
+        # Said here, next to the data, because the lite model sometimes dropped the first
+        # list when only the system prompt asked for both.
+        if passed:
+            data["how_to_present"] = (
+                "Your answer MUST contain BOTH lists, in this order, each under its own ### heading "
+                "translated into the user's language, with exactly these games and a one-line reason for "
+                "every game. (1) 'Based on your data': "
+                f"{'; '.join(r['name'] for r in recommendations[:5]) or 'nothing matched'}. "
+                "(2) 'Suggested by Gemini, checked in the database': "
+                f"{'; '.join(g['name'] for g in passed[:5])}."
+            )
+        ok = len(passed) + len(agreed)
+        followup = ToolResult(
+            data={}, label=f"Checked {len(rows)} games suggested by Gemini: {ok} passed, {len(rejected)} rejected",
+            columns=["Suggested game", "Check", *_GAME_TABLE_COLUMNS[1:]], rows=rows, row_count=len(rows),
+            elapsed_ms=(time.monotonic() - started) * 1000,
+        )
+
     if not recommendations:
         data["note"] = "No game matches all these filters - suggest relaxing one (budget, genres, review floor, years)."
 
@@ -655,7 +804,7 @@ def recommend_games(
         data=data, label=label,
         columns=["Game", "Match", *_GAME_TABLE_COLUMNS[1:]],
         rows=[[r["name"], f"{r['match_score']}", *_game_table_row(r)[1:]] for r in recommendations],
-        row_count=len(recommendations),
+        row_count=len(recommendations), followup=followup,
     )
 
 
@@ -792,7 +941,9 @@ TOOLS: list[Tool] = [
                     "rest: by a review-confidence score that accounts for review count (so 95% of 10,000 "
                     "reviews beats 100% of 3) plus popularity, and - when liked_games is given - by genre "
                     "similarity to the games the user likes. Each result has a 'why' list. Non-game software "
-                    "categories are excluded automatically. Use this for any recommendation or 'games like X'.",
+                    "categories are excluded automatically. Use this for any recommendation or 'games like X'. "
+                    "Titles you add in ai_suggestions are checked against the same limits and returned "
+                    "separately under gemini_suggestions.",
         parameters={"type": "object", "properties": {
             "genres": {"type": "array", "items": {"type": "string"},
                        "description": "Genres to include, e.g. ['RPG', 'Strategy']. Exact names from list_genres."},
@@ -822,7 +973,14 @@ TOOLS: list[Tool] = [
                                        "(great reviews, under 2,000 reviews), price_low, price_high, newest, "
                                        "biggest_discount, longest_playtime."},
             "limit": {"type": "integer", "description": f"How many games, 1-{MAX_RECOMMENDATIONS} (default 8)."},
-        }},
+            "ai_suggestions": {"type": "array", "items": {"type": "string"},
+                               "description": "6-8 real games YOU recommend from your own knowledge for this "
+                                              "user's taste (theme, story, gameplay, mood), as exact titles. Fill "
+                                              "this in whenever the user describes a taste, mood ('something "
+                                              "relaxing'), theme or liked games. Pass [] only for factual "
+                                              "rankings (cheapest, newest, top rated). Don't repeat games the "
+                                              "user named."},
+        }, "required": ["ai_suggestions"]},
         run=recommend_games,
     ),
     Tool(
@@ -866,7 +1024,9 @@ def execute(conn: sqlite3.Connection, name: str, args: dict[str, Any] | None) ->
         return None, f"Unknown tool '{name}'. Available: {', '.join(TOOLS_BY_NAME)}.", 0.0
     allowed = tool.parameters.get("properties", {})
     kwargs = {k: v for k, v in (args or {}).items() if k in allowed}
-    missing = [k for k in tool.parameters.get("required", []) if k not in kwargs]
+    # ai_suggestions is declared required only so the model decides about it every time;
+    # a call without it is still perfectly usable.
+    missing = [k for k in tool.parameters.get("required", []) if k not in kwargs and k != "ai_suggestions"]
     try:
         if missing:
             raise ToolError(f"Missing required argument(s): {', '.join(missing)}.")

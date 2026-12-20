@@ -7,7 +7,7 @@ import { Fragment, ReactNode } from "react";
  * so nothing in a reply (model output, or game names from the data) can inject markup.
  */
 
-const INLINE = /(`[^`]+`)|(\*\*(.+?)\*\*)|(\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))|(\*([^*\s](?:[^*]*[^*\s])?)\*)/;
+const INLINE = /(`[^`]+`)|(\*\*(.+?)\*\*)|(\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))|(\*(?![*\s])((?:\*\*[^*]+\*\*|[^*])+)\*)/;
 
 function renderInline(text: string, keyPrefix = "i"): ReactNode[] {
   const nodes: ReactNode[] = [];

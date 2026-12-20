@@ -116,6 +116,18 @@ SQL yourself. Ask in plain English or Polish, for example:
 - *"Which genres have the best reviews?"*, *"How has the average price changed by year?"*,
   *"Tell me about Terraria"*, or any custom question, answered with SQL.
 
+When you describe your taste, the answer has two lists:
+
+- **Based on your data** - ranked by the app's own formula from the database.
+- **Suggested by Gemini, checked in the database** - games Gemini proposes from its own
+  knowledge, which covers things the data has no field for ("fantasy", "good story",
+  "relaxing"). Each one must exist in the database, fit your budget, platform and other
+  limits, and have at least 70% positive reviews (unless you ask for a different minimum).
+  The check, including rejected games and the reason, is shown under the actions.
+
+**Save as PNG** saves the whole conversation as an image, in the current light or dark
+mode. Open the actions you want included before saving.
+
 It remembers what you said earlier in the conversation ("same budget, but racing games").
 Under each answer, **N actions on the database** expands to show every tool it ran, with
 the SQL and result tables, so you can check where each number came from. It can only
@@ -178,7 +190,7 @@ separate processes), see the "Uruchomienie — bez Dockera" section of the (Poli
 
 ## Trying it out - a quick walkthrough
 
-1. **Upload** - drop `games.csv` (or `games.json`) and click **Run ETL pipeline**. Wait
+1. **Upload** - drop `games.csv` (or `games.json`) and click **Generate & run ETL**. Wait
    for the pipeline page to show *success* (a minute or two for the full dataset).
 2. **Upload the same file again** - the game counts on the Dashboard / Warehouse page must
    stay the same (re-imports on the same day update rows, they don't duplicate them).

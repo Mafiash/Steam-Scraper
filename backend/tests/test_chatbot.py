@@ -231,3 +231,76 @@ def test_chat_drops_a_leading_assistant_greeting():
         {"role": "user", "content": "Recommend a game"},
     ])
     assert [c.role for c in contents] == ["user"]
+
+
+# ------------------------------------------------- games suggested by the model itself
+
+
+def _checks(result):
+    return {row[0]: row[1] for row in result.followup.rows}
+
+
+def test_ai_suggestions_are_checked_against_the_data_and_the_users_limits(ro):
+    result = tools.recommend_games(
+        ro, liked_games=["Dead Cells"], genres=["RPG"], max_price=15, platforms=["windows"], limit=1,
+        ai_suggestions=["Hades", "Farm Sim", "Dead Cells", "A Game That Does Not Exist", "Tiny Perfect", "Photo Tool Pro"],
+    )
+    checks = _checks(result)
+    assert "over budget" in checks["Hades"]
+    assert checks["Farm Sim"] == "Passed"  # not an RPG: suggestions may go beyond the genre filter
+    assert "already liked" in checks["Dead Cells"]
+    assert "not in the database" in checks["A Game That Does Not Exist"]
+    assert "too few reviews" in checks["Tiny Perfect"]
+    assert "excluded genre" in checks["Photo Tool Pro"]
+    assert [g["name"] for g in result.data["gemini_suggestions"]["passed"]] == ["Farm Sim"]
+    assert len(result.data["gemini_suggestions"]["rejected"]) == 5
+
+
+def test_ai_suggestion_already_in_the_database_list_is_marked_as_agreement(ro):
+    result = tools.recommend_games(ro, genres=["RPG"], ai_suggestions=["hades"])
+    assert result.data["gemini_suggestions"]["also_in_database_list"] == ["Hades"]
+    assert result.data["gemini_suggestions"]["passed"] == []
+    assert next(r for r in result.data["recommendations"] if r["name"] == "Hades")["also_suggested_by_gemini"]
+
+
+def test_ai_suggestions_do_not_change_the_database_ranking(ro):
+    plain = tools.recommend_games(ro, liked_games=["Hades"])
+    assert plain.followup is None and "gemini_suggestions" not in plain.data
+    assert _names(plain) == _names(tools.recommend_games(ro, liked_games=["Hades"], ai_suggestions=["Free Brawler"]))
+
+
+def test_ai_suggestion_with_weak_reviews_is_rejected_unless_the_user_allows_it(conn):
+    _seed(conn)
+    conn.execute("UPDATE fact_game SET negative_reviews = 60000 WHERE positive_reviews = 40000")
+    conn.commit()
+    assert "reviews too low (40%)" in _checks(tools.recommend_games(conn, ai_suggestions=["Free Brawler"], limit=1))["Free Brawler"]
+    allowed = tools.recommend_games(conn, ai_suggestions=["Free Brawler"], limit=1, min_review_score=30)
+    assert _checks(allowed)["Free Brawler"] == "Passed"
+
+
+@pytest.mark.parametrize("suggested, stored, matches", [
+    ("The Witcher 3: Wild Hunt", "The Witcher® 3 - Wild Hunt", True),
+    ("Dragon Age: Inquisition", "Dragon Age™ Inquisition", True),
+    ("Baldurs Gate", "Baldur's Gate: Enhanced Edition", True),
+    ("Divinity: Original Sin 2 - Definitive Edition", "Divinity: Original Sin 2", True),
+    ("Oblivion Game of the Year Edition", "Oblivion® Game of the Year Edition (2009)", True),
+    ("Gothic", "Gothic 3", False),
+    ("Dark Souls", "Dark Souls III", False),
+    ("!!!", "Gothic", False),
+])
+def test_suggested_titles_must_be_the_same_game_not_a_partial_match(conn, suggested, stored, matches):
+    _seed(conn)
+    conn.execute("UPDATE dim_game SET game_name = ? WHERE app_id = '1'", (stored,))
+    conn.commit()
+    found = tools._find_exact_title(conn, suggested)
+    assert (found is not None and found["game_name"] == stored) if matches else found is None
+
+
+def test_chat_shows_the_suggestion_check_as_its_own_step(fake_gemini):
+    calls = fake_gemini([
+        _function_call_response("recommend_games", {"liked_games": ["Dead Cells"], "ai_suggestions": ["Farm Sim", "Nope"]}),
+        _text_response("Two lists."),
+    ])
+    result = agent.chat([{"role": "user", "content": "Like Dead Cells"}])
+    assert [s["tool"] for s in result["steps"]] == ["recommend_games", "gemini_suggestions"]
+    assert len(calls[1]["contents"][-1].parts) == 1  # still one response per function call

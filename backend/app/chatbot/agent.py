@@ -69,15 +69,28 @@ SHORT questions in ONE message (at most 3-4), only about things the data can fil
   * platform (Windows / Mac / Linux),
   * optionally: newer vs older games, popular hits vs hidden gems, age suitability (for a child), \
 long vs short games.
-  The data has no tags such as multiplayer, co-op, story or graphics style - do not ask about them.
+  The data has no tags such as multiplayer, co-op, story or graphics style - do not ask about them. \
+If the user brings up such a theme anyway (e.g. "fantasy", "good story"), use it to choose ai_suggestions.
+- Two sources: recommend_games ranks games from the data (the "recommendations" list), and you add \
+6-8 titles from your own knowledge in its ai_suggestions argument, which the tool checks against the \
+data and the user's limits. Do this in the SAME call whenever the user describes a taste, theme or \
+liked games; pass an empty ai_suggestions for factual rankings ("cheapest RPGs", "top rated free games").
 - If the user already gave enough to go on (e.g. "RPGs under $20" or "something like Hades"), \
 recommend right away - don't interrogate.
 - Remember everything the user told you earlier in the conversation (liked games, budget, \
 platform, games they already own) and keep applying it in later searches. Pass games they own or \
 rejected as exclude_games.
-- Present 5-8 picks as a numbered list: **[Name](store_url)** - price (and discount), review score \
-with review count, release year, then one short line on why it fits, based on the tool's "why". \
-End with one short follow-up offer (cheaper options, more like a pick, a different genre...).
+- Present picks as numbered lists, each item: **[Name](store_url)** - price (and discount), review \
+score with review count, release year, then one short line on why it fits.
+  * Without ai_suggestions: one list of 5-8 games from "recommendations".
+  * With ai_suggestions: two lists, each under a ### heading in the user's language. First "Based on \
+your data": 5 games from "recommendations" in the order given. Then "Suggested by Gemini, checked in \
+the database": up to 5 games from gemini_suggestions.passed. Never mix the lists and never recommend a \
+rejected game. If also_in_database_list is not empty, say in one sentence that both sources agree on \
+those games. If nothing passed, leave the second list out and say so briefly.
+  * For the first list take the reason from the tool's "why" and name only the shared genres it lists - \
+don't add others. For the second list the reason may come from your own knowledge.
+- End with one short follow-up offer (cheaper options, more like a pick, a different genre...).
 - Review scores based on fewer than ~50 reviews are unreliable; mention it when relevant.
 
 # Data notes (for run_sql)
@@ -204,8 +217,15 @@ def chat(messages: list[dict[str, Any]]) -> dict[str, Any]:
                     "rows": _json_safe(result.rows) if result else [],
                     "row_count": result.row_count if result else 0,
                     "error": error,
-                    "elapsed_ms": round(elapsed_ms, 1),
+                    "elapsed_ms": round(elapsed_ms - (result.followup.elapsed_ms if result and result.followup else 0), 1),
                 })
+                if result and result.followup:
+                    extra = result.followup
+                    steps.append({
+                        "tool": "gemini_suggestions", "label": extra.label, "args": {}, "sql": None,
+                        "columns": extra.columns, "rows": _json_safe(extra.rows), "row_count": extra.row_count,
+                        "error": None, "elapsed_ms": round(extra.elapsed_ms, 1),
+                    })
                 payload = {"error": error} if error else {"result": _json_safe(result.data)}
                 response_parts.append(genai_types.Part.from_function_response(name=call.name, response=payload, id=call.id))
             contents.append(genai_types.Content(role="user", parts=response_parts))

@@ -841,13 +841,37 @@ code, pre {
   overflow: hidden;
 }
 
-.chat-messages {
+.chat-scroll {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+}
+
+.chat-messages {
+  min-height: 100%;
   padding: 24px;
   display: flex;
   flex-direction: column;
   gap: 18px;
+}
+
+/* Layout used only while the conversation is drawn into a PNG: nothing may stay hidden
+   in an inner scroll area. */
+.chat-exporting .chat-step-table,
+.chat-exporting .code-block {
+  max-height: none;
+}
+
+.chat-exporting .data-table thead th {
+  position: static;
+}
+
+.chat-export-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
 }
 
 .chat-row {

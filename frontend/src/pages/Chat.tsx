@@ -2,6 +2,7 @@ import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ChatMessage, ChatStatus, ChatStep, getChatStatus, sendChat } from "../api/client";
 import ChatMarkdown from "../components/ChatMarkdown";
+import { downloadAsPng } from "../exportImage";
 
 interface UiMessage {
   id: string;
@@ -98,7 +99,7 @@ function StepCard({ step }: { step: ChatStep }) {
             </table>
           </div>
           {step.rows.length > PREVIEW_ROWS && (
-            <button className="chat-link-btn" onClick={() => setShowAll((v) => !v)} type="button">
+            <button className="chat-link-btn" data-export="skip" onClick={() => setShowAll((v) => !v)} type="button">
               {showAll ? "Show fewer rows" : `Show all ${step.rows.length} rows`}
             </button>
           )}
@@ -134,6 +135,9 @@ export default function Chat() {
   const [input, setInput] = useState("");
   const [pending, setPending] = useState(false);
   const [status, setStatus] = useState<ChatStatus | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const threadRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -151,6 +155,16 @@ export default function Chat() {
     }
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, pending]);
+
+  // Runs after the render that switched the thread to its export layout (title shown,
+  // inner scroll areas expanded), so the image gets that layout.
+  useEffect(() => {
+    if (!exporting || !threadRef.current) return;
+    const stamp = new Date().toLocaleString("sv-SE").slice(0, 16).replace(" ", "_").replace(":", "-");
+    downloadAsPng(threadRef.current, `steam-assistant_${stamp}.png`)
+      .catch((err) => setExportError(`Could not save the image: ${errorMessage(err)}`))
+      .finally(() => setExporting(false));
+  }, [exporting]);
 
   async function ask(history: UiMessage[]) {
     setPending(true);
@@ -210,14 +224,28 @@ export default function Chat() {
             </span>
           )}
           {!empty && (
-            <button
-              className="btn btn-ghost"
-              type="button"
-              onClick={() => setMessages([])}
-              disabled={pending}
-            >
-              New chat
-            </button>
+            <>
+              <button
+                className="btn btn-ghost"
+                type="button"
+                title="Saves the whole conversation. Actions you have opened are included."
+                onClick={() => {
+                  setExportError(null);
+                  setExporting(true);
+                }}
+                disabled={pending || exporting}
+              >
+                {exporting ? "Saving..." : "Save as PNG"}
+              </button>
+              <button
+                className="btn btn-ghost"
+                type="button"
+                onClick={() => setMessages([])}
+                disabled={pending || exporting}
+              >
+                New chat
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -229,65 +257,75 @@ export default function Chat() {
         </div>
       )}
 
-      <div className="card chat-window">
-        <div className="chat-messages">
-          {empty && (
-            <div className="chat-welcome">
-              <h2>What would you like to know?</h2>
-              <p className="muted">
-                I can recommend games based on what you like, compare genres and prices, look up any game,
-                or answer custom questions with SQL - read-only, so the data is always safe.
-              </p>
-              <div className="chat-suggestions">
-                {SUGGESTIONS.map((s) => (
-                  <button key={s.title} className="chat-suggestion" type="button" onClick={() => send(s.prompt)}>
-                    <span className="chat-suggestion-title">{s.title}</span>
-                    <span className="chat-suggestion-prompt">{s.prompt}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
+      {exportError && <div className="chat-banner">{exportError}</div>}
 
-          {messages.map((m) =>
-            m.role === "user" ? (
-              <div key={m.id} className="chat-row chat-row-user">
-                <div className="chat-bubble chat-bubble-user">{m.content}</div>
+      <div className="card chat-window">
+        <div className="chat-scroll">
+          <div ref={threadRef} className={`chat-messages${exporting ? " chat-exporting" : ""}`}>
+            {exporting && (
+              <div className="chat-export-title">
+                <strong>Steam Assistant</strong>
+                <span className="muted">{new Date().toLocaleString()}</span>
               </div>
-            ) : (
-              <div key={m.id} className="chat-row chat-row-assistant">
-                <div className="chat-assistant-body">
-                  {m.steps && m.steps.length > 0 && <StepsPanel steps={m.steps} />}
-                  {m.error ? (
-                    <div className="error-box chat-error">
-                      {m.content}
-                      <div>
-                        <button className="btn btn-ghost chat-retry" type="button" onClick={retry} disabled={pending}>
-                          Try again
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="chat-bubble chat-bubble-assistant">
-                      <ChatMarkdown text={m.content} />
-                    </div>
-                  )}
+            )}
+            {empty && (
+              <div className="chat-welcome">
+                <h2>What would you like to know?</h2>
+                <p className="muted">
+                  I can recommend games based on what you like, compare genres and prices, look up any game,
+                  or answer custom questions with SQL - read-only, so the data is always safe.
+                </p>
+                <div className="chat-suggestions">
+                  {SUGGESTIONS.map((s) => (
+                    <button key={s.title} className="chat-suggestion" type="button" onClick={() => send(s.prompt)}>
+                      <span className="chat-suggestion-title">{s.title}</span>
+                      <span className="chat-suggestion-prompt">{s.prompt}</span>
+                    </button>
+                  ))}
                 </div>
               </div>
-            ),
-          )}
+            )}
 
-          {pending && (
-            <div className="chat-row chat-row-assistant">
-              <div className="chat-bubble chat-bubble-assistant chat-typing">
-                <span className="chat-dot" />
-                <span className="chat-dot" />
-                <span className="chat-dot" />
-                <span className="muted">Thinking and querying the warehouse…</span>
+            {messages.map((m) =>
+              m.role === "user" ? (
+                <div key={m.id} className="chat-row chat-row-user">
+                  <div className="chat-bubble chat-bubble-user">{m.content}</div>
+                </div>
+              ) : (
+                <div key={m.id} className="chat-row chat-row-assistant">
+                  <div className="chat-assistant-body">
+                    {m.steps && m.steps.length > 0 && <StepsPanel steps={m.steps} />}
+                    {m.error ? (
+                      <div className="error-box chat-error">
+                        {m.content}
+                        <div>
+                          <button className="btn btn-ghost chat-retry" data-export="skip" type="button" onClick={retry} disabled={pending}>
+                            Try again
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="chat-bubble chat-bubble-assistant">
+                        <ChatMarkdown text={m.content} />
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ),
+            )}
+
+            {pending && (
+              <div className="chat-row chat-row-assistant">
+                <div className="chat-bubble chat-bubble-assistant chat-typing">
+                  <span className="chat-dot" />
+                  <span className="chat-dot" />
+                  <span className="chat-dot" />
+                  <span className="muted">Thinking and querying the warehouse…</span>
+                </div>
               </div>
-            </div>
-          )}
-          <div ref={bottomRef} />
+            )}
+            <div ref={bottomRef} />
+          </div>
         </div>
 
         <form className="chat-composer" onSubmit={onSubmit}>
