@@ -22,9 +22,7 @@ from . import tools
 
 logger = logging.getLogger("steam_etl.chatbot")
 
-# Flash-Lite: it has been reliably available when the bigger Flash models were
-# overloaded (503), it's fast, and the heavy lifting (ranking, statistics) happens in
-# the tools, not in the model. Fallback is the other lite model that was up.
+
 CHAT_MODEL = os.getenv("GEMINI_CHAT_MODEL", "gemini-3.5-flash-lite")
 CHAT_FALLBACK_MODEL = os.getenv("GEMINI_CHAT_FALLBACK_MODEL", "gemini-3.1-flash-lite")
 

@@ -1,205 +1,119 @@
-# Steam Scraper — Usage Guide
+# Steam Scraper - instrukcja użytkownika
 
-A mini data warehouse for Steam game price/trend analysis, built around one idea: instead
-of hand-writing ETL code for each source file format, an LLM (Google Gemini) generates the
-mapping code on the fly, from the source format and the target star-schema DDL. The app
-lets you upload the same Steam dataset as CSV, JSON, or XLSX, watch the LLM generate and
-run the ETL for each, and compare how it does across formats — then explore the resulting
-warehouse and get simple decision-support signals out of it.
+Instrukcja prowadzi przez uruchomienie i obsługę programu krok po kroku. Opis architektury,
+modelu danych i ewaluacji znajduje się w [README.md](README.md). Interfejs aplikacji jest po
+angielsku, dlatego nazwy przycisków podajemy w oryginale.
 
-This guide is about *using* the running app. For architecture/internals, see the (Polish)
-[README.md](README.md) — most of it (code, comments, API paths) is in English regardless.
+## Czego potrzebujesz
 
-## Requirements
+- **Bez Dockera:** [Python 3.10+](https://www.python.org/downloads/) (w instalatorze zaznacz
+  "Add python.exe to PATH") oraz [Node.js LTS](https://nodejs.org/).
+- **Z Dockerem:** tylko [Docker Desktop](https://www.docker.com/products/docker-desktop/).
+- **Klucz API Gemini**, darmowy na [aistudio.google.com](https://aistudio.google.com/apikey).
+- **Dane:** `games.csv` lub `games.json` z
+  [Kaggle: Steam Games Dataset](https://www.kaggle.com/datasets/fronkongames/steam-games-dataset).
 
-Either of these works - pick whichever you have:
+## Uruchomienie
 
-- **Without Docker:** [Python 3.10+](https://www.python.org/downloads/) (tick *"Add
-  python.exe to PATH"* in the installer) and [Node.js LTS](https://nodejs.org/). Node is
-  only used to build the web interface on the first run and after frontend changes.
-- **With Docker:** [Docker Desktop](https://www.docker.com/products/docker-desktop/) and
-  nothing else.
+1. Skopiuj `.env.example` do pliku `.env` w tym samym katalogu i wpisz klucz w
+   `GEMINI_API_KEY`. Bez Dockera zadziała też `backend\.env`.
+2. Uruchom program:
+   - **Windows:** dwuklik na [start.bat](start.bat). Jeśli Docker nie jest zainstalowany,
+     skrypt sam uruchomi [start-local.bat](start-local.bat).
+   - **Mac / Linux:** `./start.sh` albo `docker compose up --build`.
+3. Poczekaj, aż przeglądarka otworzy **http://localhost:8000**. Pierwszy start trwa kilka
+   minut, kolejne kilka sekund.
+4. **Zatrzymanie:** bez Dockera zamknij okno konsoli lub naciśnij Ctrl+C, z Dockerem użyj
+   `docker compose down`.
 
-You also need a Gemini API key, free at [aistudio.google.com](https://aistudio.google.com/apikey).
+Klucz można też wkleić w aplikacji: przycisk **Settings** w prawym górnym rogu.
 
-## Starting the app
+## Strony aplikacji
 
-1. Put your key in a `.env` file: copy `.env.example` to `.env` (next to
-   `docker-compose.yml` - this location works for both ways of running) and paste your key
-   into `GEMINI_API_KEY`. Without Docker, `backend\.env` works too.
-2. Run it:
-   - **Windows:** double-click [start.bat](start.bat). It uses Docker if it is installed,
-     and otherwise runs [start-local.bat](start-local.bat), which needs no Docker. You can
-     also double-click `start-local.bat` directly.
-   - **Mac/Linux (Docker):** `./start.sh`, or `docker compose up --build`.
-3. The first run takes a few minutes (installing packages, building the interface); later
-   starts take seconds. The browser opens **http://localhost:8000** by itself.
-4. **Without Docker**, the app runs in the console window: closing it (or pressing Ctrl+C)
-   stops the app. Everything it installs stays inside the project folder (`.venv`,
-   `frontend
-ode_modules`).
+### 1. Upload - wczytanie danych
 
-Don't have a key yet, or want to change it later without editing `.env` and restarting?
-Click the **Settings** button in the top navbar once the app is open — see [Settings](#settings-api-key)
-below.
+1. Przeciągnij plik CSV, JSON lub XLSX albo kliknij pole i wybierz go z dysku.
+2. Kliknij **Generate & run ETL**. Gemini napisze kod dla tego pliku, a program go uruchomi.
+   Przy błędzie model poprawia kod, łącznie do 3 prób.
+3. Aplikacja przejdzie do strony z postępem importu.
 
-## The pages
+Pliki innych typów są rozpoznawane, ale nie da się ich przetworzyć. Tabela **How the LLM has
+done, by format** porównuje dotychczasowe uruchomienia według formatu.
 
-### 1. Upload
+W danej chwili działa tylko jeden import. W tym czasie nie można też wyczyścić bazy.
 
-Drag a file onto the dropzone, or click it to browse. Any file is accepted; only CSV,
-JSON, and XLSX are actually processable — anything else (a PDF, a screenshot, ...) is
-detected honestly and the app tells you it can't be mapped, rather than pretending it can.
+### 2. ETL run - przebieg importu
 
-Once a file is accepted, click **Generate & run ETL**. This kicks off:
+- **Rows written:** liczba zapisanych wierszy. `removed_incomplete` to gry usunięte z powodu
+  brakujących danych, np. bez gatunku.
+- **Field mapping:** które kolumny pliku trafiły do których kolumn bazy i dlaczego.
+- **Generated code:** kod napisany przez model.
+- **Attempt log:** wszystkie próby wraz z błędami.
 
-1. The file's format and a small representative sample of its rows are sent to Gemini
-   along with the warehouse's schema (DDL).
-2. Gemini writes a Python function that maps the source columns onto the warehouse's
-   dimension/fact tables.
-3. That code runs in an isolated subprocess against your *actual* uploaded file (not just
-   the sample) — sandboxed (no filesystem/network access, only a fixed allowlist of
-   data-munging libraries) and time-bounded (killed outright if it hangs).
-4. If it errors, the error is fed back to Gemini for a corrected attempt (up to 3 tries
-   total) before giving up.
+### 3. Dashboard - przegląd danych
 
-You'll be redirected to a **Pipeline run** page to watch this happen live.
+- **Warehouse at a glance:** liczba gier, średnia cena, udział gier darmowych, odsetek
+  pozytywnych recenzji, średni czas gry i najczęstszy gatunek.
+- **Decision support:** gry drogie i dobrze oceniane, którym może pomóc promocja, oraz drogie
+  i słabo oceniane, których cena może wymagać korekty.
+- **Price & discount by release-year cohort:** średnie ceny i rabaty według roku premiery.
+- **Tabela gier:** filtrowanie po początku nazwy i sortowanie po kliknięciu nagłówka.
+  Kliknięcie wiersza pokazuje historię ceny.
+- **Clear database:** usuwa zaimportowane gry. Stałe tabele dat i platform pozostają.
 
-Below the upload box, a **"How the LLM has done, by format"** table shows aggregate stats
-from every past run (success rate, average attempts, most common failure types) — the
-actual research question this project is about.
+### 4. Warehouse - baza i SQL
 
-### 2. Pipeline run
+- **Table relationships:** schemat bazy z aktualną liczbą wierszy.
+- **SQL console:** zapytania tylko do odczytu (do 500 wierszy i 20 sekund). Są gotowe
+  przykłady, historia ostatnich 10 zapytań i eksport do CSV.
 
-Shows the live status of one ETL run: which attempt it's on, a step-by-step status line,
-and (once finished) the rows written per table, the generated Python code itself, a
-**field mapping table** (Gemini's own explanation of which source column maps to which
-warehouse column and why), and the full attempt log if there were retries.
+### 5. Assistant - chatbot
 
-### 3. Dashboard
+Pisz po polsku lub angielsku, np.:
 
-The warehouse's contents, once something has been loaded:
+- "Poleć mi grę" - asystent najpierw zapyta o ulubione gry, gatunki, budżet i platformę.
+- "Lubię Wiedźmina 3 i fantasy, do 100 dolarów, gram na Windowsie" - od razu poleci gry.
+- "Opowiedz więcej o pierwszej" - pamięta wcześniejszą rozmowę.
+- "Które gatunki mają najlepsze recenzje?" - policzy statystyki.
+- "Pokaż 5 najtańszych gier RPG" - wyszuka i posortuje dane.
 
-- **KPI tiles** — games in warehouse, average price, % free-to-play, positive review
-  rate, average playtime, most common genre.
-- **Decision support** — two rule-based lists: games priced above average with no active
-  discount and strong reviews (*discount candidates* — a sale is likely to convert), and
-  the same price/discount situation but with weak reviews (*reprice candidates* — the
-  price itself looks like the problem). Click a row to see that game's price history.
-- **Price & discount by release-year cohort** — a bar chart, since a single-snapshot
-  import can't show a real time series (see the note on that page).
-- **The full table** — every game, filterable (name, prefix match) and sortable by any
-  column. Click a row for its price history chart. A **Clear database** button wipes
-  the loaded data (not the seeded reference tables) if you want to start over.
+Rekomendacje mają zwykle dwie listy: **na podstawie danych** oraz **propozycje Gemini
+sprawdzone w bazie**. Jeśli podasz kilka platform, wystarczy, że gra działa na jednej z nich.
+Gdy ma działać na wszystkich, napisz to wprost.
 
-### 4. Warehouse
+- **Actions on the database** pod odpowiedzią pokazuje użyte narzędzia, tabele wyników i
+  powody odrzucenia gier.
+- **Save as PNG** zapisuje całą rozmowę jako obraz. Wcześniej rozwiń akcje, które mają się na
+  nim znaleźć.
+- **New chat** zaczyna nową rozmowę.
 
-Two things:
+Asystent tylko odczytuje dane, więc nie może ich zmienić. Rekomendacja trwa zwykle 10-20 sekund.
 
-- **Table relationships** — a diagram of the star schema (`fact_game` in the middle,
-  its dimensions and the genre bridge table around it), with live row counts per table.
-- **SQL console** — a **read-only** query box (`SELECT` / `WITH` / `EXPLAIN` only; capped
-  at 500 rows and 20 seconds) for exploring the data directly. A few example queries are
-  one click away, your last 10 queries are remembered (locally, in your browser), and
-  results can be exported to CSV.
+## Przykładowy przebieg testu
 
-### 5. Assistant
+1. Na stronie **Dashboard** kliknij **Clear database**, jeśli w bazie są dane z innego dnia.
+2. Wczytaj `games.csv`. Na stronie **Warehouse** tabele `dim_game` i `fact_game` powinny mieć
+   po 117 432 wiersze.
+3. Wczytaj ten sam plik ponownie tego samego dnia. Liczby nie powinny się zmienić.
+4. Wczytaj `games.json`. Liczba gier wzrośnie do 130 530, bo ten plik zawiera więcej gier.
+5. Uruchom przykładowe zapytanie na stronie **Warehouse**.
+6. Zapytaj asystenta o rekomendację i rozwiń **actions on the database**.
+7. Kliknij **Clear database**. Liczba gier spadnie do zera.
 
-A chatbot (**Steam Assistant**) that works on the loaded data, so you don't have to write
-SQL yourself. Ask in plain English or Polish, for example:
+## Rozwiązywanie problemów
 
-- *"Recommend me a game"* - it asks a few short questions first (games you like, genres,
-  budget, platform), then recommends.
-- *"I loved Hades and Dead Cells, budget $15, Windows"* - recommends right away, ranked by
-  similarity to those games and by review score (adjusted for how many reviews a game has,
-  so 95% of 10,000 reviews beats 100% of 3).
-- *"Which genres have the best reviews?"*, *"How has the average price changed by year?"*,
-  *"Tell me about Terraria"*, or any custom question, answered with SQL.
+| Problem | Rozwiązanie |
+|---|---|
+| "No API key configured" | Wpisz klucz w `.env` i uruchom program ponownie albo wklej go w **Settings**. |
+| Model jest przeciążony (503) | Program sam ponawia próby i używa modelu zapasowego. Jeśli to nie pomoże, spróbuj za kilka minut. |
+| Przekroczony limit (quota / budget) | To limit konta Google albo dzienny limit aplikacji z pliku `.env`. Wykorzystanie limitu ETL widać na górnym pasku. |
+| Odpowiedź asystenta trwa około minuty | Osiągnięto minutowy limit darmowego konta Gemini. Program czeka i ponawia zapytanie. |
+| "An ETL job is still running" | Poczekaj na koniec importu. |
+| `fact_game` ma dwa razy więcej wierszy niż `dim_game` | Dane zaimportowano w dwóch różnych dniach. To zamierzone, bo baza przechowuje historię cen. |
+| Port 8000 jest zajęty | Program prawdopodobnie już działa. Otwórz http://localhost:8000 lub zamknij poprzednie okno. |
+| Brakuje miejsca na dysku | W `backend/landing/` zostają kopie wczytanych plików. Po zamknięciu programu można je usunąć. |
 
-When you describe your taste, the answer has two lists:
+## Testy automatyczne
 
-- **Based on your data** - the app's own formula ranks the database and keeps the best 30;
-  Gemini then judges which of them really feel like what you asked for (setting, style,
-  gameplay), because the data only knows broad genres: The Witcher 3 and Persona 5 are
-  both just "RPG". The verdict and reason for each game are shown under the actions.
-- **Suggested by Gemini, checked in the database** - games Gemini proposes from its own
-  knowledge, which covers things the data has no field for ("fantasy", "good story",
-  "relaxing"). Each one must exist in the database, fit your budget, platform and other
-  limits, and have at least 70% positive reviews (unless you ask for a different minimum).
-  The check, including rejected games and the reason, is shown under the actions.
-
-**Save as PNG** saves the whole conversation as an image, in the current light or dark
-mode. Open the actions you want included before saving.
-
-It remembers what you said earlier in the conversation ("same budget, but racing games").
-Under each answer, **N actions on the database** expands to show every tool it ran, with
-the SQL and result tables, so you can check where each number came from. It can only
-**read** the data: its database connection is read-only, so it can't change or delete
-anything. It needs data loaded first (Upload page).
-
-It uses its own Gemini model (`GEMINI_CHAT_MODEL`, default `gemini-3.5-flash-lite`, with
-`GEMINI_CHAT_FALLBACK_MODEL` if that one is overloaded) and its own daily call budget
-(`GEMINI_CHAT_DAILY_CALL_BUDGET`, default 300). One message can take a few calls when
-it runs several tools, and chatting never uses up the ETL budget.
-
-### Settings (API key)
-
-Click **Settings** in the navbar. You can paste an API key here instead of (or in addition to)
-the one in `.env` — a key set this way takes priority immediately, no restart needed.
-Useful for trying a different key without touching the `.env` file, or for a shared/demo
-deployment where editing `.env` isn't convenient. Clearing it reverts to `.env`. The key
-is never shown back to you in full once saved — only a masked preview (e.g. `••••1234`)
-and whether it's currently coming from your override or from `.env`.
-
-## Getting a dataset to try
-
-The project is built around the Kaggle
-["Steam Games Dataset"](https://www.kaggle.com/datasets/fronkongames/steam-games-dataset):
-download it, and upload the CSV and JSON versions separately through the Upload page to
-compare how the LLM handles each. Any XLSX with similar tabular game data works too, to
-cover all three formats.
-
-**Large files:** the full dataset is large (hundreds of MB, 100k+ games) and the
-LLM-generated code usually processes rows in a plain Python loop — at that scale a single
-attempt can hit the execution time limit before finishing. For trying the pipeline out,
-cut a smaller sample first (e.g. the first few hundred rows) and upload that instead.
-
-## Troubleshooting
-
-- **"Warehouse contents" / Dashboard looks empty right after a successful run.** Check the
-  result on the Pipeline run page: if it shows `removed_incomplete`, the ETL wrote rows
-  but a data-quality cleanup step then removed games missing a required field (this is
-  usually a data issue, not a bug — one column your source doesn't actually have). If it
-  shows `incomplete_cleanup_skipped: true`, the app detected that cleanup would have
-  removed *everything* and skipped it instead, on purpose — refresh the Dashboard, your
-  data should be there.
-- **A run fails immediately with a quota/budget message.** Either Google's own free-tier
-  rate limit was hit (wait for it to reset, shown in the error), or the app's own
-  self-imposed daily call budget (`GEMINI_DAILY_CALL_BUDGET` in `.env`, default 200) is
-  used up for the day — this is a safety net against a runaway loop burning your real
-  quota, not Google's own limit. Check current usage via the badge in the navbar.
-- **"No API key configured."** Set one in `.env` (`GEMINI_API_KEY`) or via Settings.
-- **The app won't start / port 8000 already in use.** Something else is using that port,
-  or a previous container is still running — check with `docker compose logs` and
-  `docker compose down` if needed, then start again.
-
-## Running the tests
-
-Double-click [run-tests.bat](run-tests.bat) (after `start-local.bat` has run once), or run
-`cd backend && pytest` in the project's Python environment. The suite needs no API key or
-network - Gemini is mocked. For development with live reload (backend and frontend as two
-separate processes), see the "Uruchomienie — bez Dockera" section of the (Polish)
-[README.md](README.md).
-
-## Trying it out - a quick walkthrough
-
-1. **Upload** - drop `games.csv` (or `games.json`) and click **Generate & run ETL**. Wait
-   for the pipeline page to show *success* (a minute or two for the full dataset).
-2. **Upload the same file again** - the game counts on the Dashboard / Warehouse page must
-   stay the same (re-imports on the same day update rows, they don't duplicate them).
-3. **Dashboard** - browse the games, charts and decision-support lists.
-4. **Warehouse** - check the row counts, try the example SQL queries.
-5. **Assistant** - click a suggestion, or ask e.g. *"I loved Hades, what should I play
-   under $15?"* and then *"tell me more about the first one"*.
-6. **Clear database** (Dashboard) - everything empties; while an import is still running
-   this is refused on purpose.
+Dwuklik na [run-tests.bat](run-tests.bat), po jednorazowym uruchomieniu `start-local.bat`.
+Testy nie wymagają klucza API ani internetu.

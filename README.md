@@ -1,19 +1,159 @@
 # Steam Scraper
 
-> English usage guide: [USAGE.md](USAGE.md) — a from-scratch walkthrough (setup, all three
-> pages, troubleshooting) for anyone not reading Polish. This README stays in Polish since
-> it documents the project for its course context.
+Mini-hurtownia danych o grach ze Steam, w której kod ETL pisze model językowy (Google
+Gemini). Aplikacja przyjmuje ten sam zbiór danych w trzech formatach (CSV, JSON, XLSX),
+wykrywa format, zleca modelowi napisanie kodu mapującego dane na wspólny schemat gwiazdy,
+uruchamia ten kod i zapisuje wynik w bazie SQLite. Na załadowanych danych działają
+dashboard, konsola SQL oraz chatbot, który odpowiada na pytania i poleca gry.
 
-Mini-hurtownia danych Steam z autogeneracją kodu ETL przez LLM (Gemini). System przyjmuje
-ten sam zbiór danych Steam w trzech formatach (CSV, JSON, XLSX), wykrywa format i za każdym
-razem zleca modelowi wygenerowanie kodu mapującego dane na wspólny model gwiazdy, aby
-porównać, jak LLM radzi sobie z różnymi formatami wejścia.
+**Pytanie badawcze:** jak dobrze LLM radzi sobie z automatycznym generowaniem kodu ETL dla
+tych samych danych zapisanych w różnych formatach?
+
+## Spis treści
+
+1. [Zespół](#zespół)
+2. [Najważniejsze funkcje](#najważniejsze-funkcje)
+3. [Uruchomienie](#uruchomienie)
+4. [Jak korzystać z programu](#jak-korzystać-z-programu)
+5. [Architektura](#architektura)
+6. [Model danych](#model-danych)
+7. [Jak działa generowanie ETL](#jak-działa-generowanie-etl)
+8. [Asystent (chatbot)](#asystent-chatbot)
+9. [Dane wejściowe](#dane-wejściowe)
+10. [Ewaluacja](#ewaluacja)
+11. [Testy automatyczne](#testy-automatyczne)
+12. [Konfiguracja](#konfiguracja)
+13. [API](#api)
+14. [Ograniczenia i dalszy rozwój](#ograniczenia-i-dalszy-rozwój)
+
+## Zespół
+
+| Osoba | Zakres prac |
+|---|---|
+| Olivier Trela | Skrypty automatyzujące proces ETL |
+| Mateusz Smuda | Chatbot rekomendujący gry |
+| Krzysztof Czerwonka | Interfejs użytkownika i dostęp do danych |
+| Bartosz Matyjaszewski | Zebranie danych testowych, walidacja wyników, testy programu z użyciem Ollamy na innych promptach |
+
+## Najważniejsze funkcje
+
+- **Automatyczny ETL:** wykrywanie formatu pliku, generowanie kodu przez Gemini,
+  uruchomienie w osobnym procesie i do 3 prób z samodzielnym poprawianiem błędów.
+- **Hurtownia w schemacie gwiazdy** z historią importów: jeden wiersz faktów na grę na
+  dzień. Ponowny import tego samego dnia aktualizuje dane, zamiast je powielać.
+- **Dashboard:** wskaźniki, wykresy, tabela gier i reguły wspomagania decyzji cenowych.
+- **Konsola SQL** tylko do odczytu, z przykładami i eksportem do CSV.
+- **Asystent:** chatbot po polsku i angielsku, który poleca gry, liczy statystyki i sam
+  wykonuje zapytania do bazy. Rozmowę można zapisać jako PNG.
+- **Porównanie formatów:** statystyki, jak model poradził sobie z CSV, JSON i XLSX.
+
+## Uruchomienie
+
+### 1. Klucz API
+
+Potrzebny jest klucz Gemini, dostępny za darmo na
+[aistudio.google.com](https://aistudio.google.com/apikey). Skopiuj `.env.example` do pliku
+`.env` w głównym katalogu projektu i wpisz klucz w `GEMINI_API_KEY`. Klucz można też wkleić
+już w działającej aplikacji, pod przyciskiem **Settings**.
+
+### 2. Start
+
+| System | Sposób |
+|---|---|
+| Windows | Dwuklik na [start.bat](start.bat). Używa Dockera, a jeśli go nie ma, uruchamia [start-local.bat](start-local.bat). |
+| Windows bez Dockera | Dwuklik na [start-local.bat](start-local.bat). Wymaga [Pythona 3.10+](https://www.python.org/downloads/) (z opcją "Add python.exe to PATH") i [Node.js LTS](https://nodejs.org/). |
+| Mac / Linux | `./start.sh` (wymaga [Docker Desktop](https://www.docker.com/products/docker-desktop/)) |
+| Dowolny z Dockerem | `docker compose up --build` |
+
+Pierwsze uruchomienie trwa kilka minut (instalacja pakietów, budowanie interfejsu), kolejne
+kilka sekund. Aplikacja działa pod adresem **http://localhost:8000**; skrypty same otwierają
+przeglądarkę.
+
+`start-local.bat` tworzy środowisko `.venv`, instaluje `requirements.txt`, buduje interfejs
+i uruchamia serwer. Zamknięcie okna konsoli zatrzymuje aplikację. W wersji z Dockerem
+zatrzymuje ją `docker compose down`.
+
+### Tryb deweloperski (dwa procesy)
+
+```powershell
+# terminal 1 - backend
+cd backend
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r ../requirements.txt
+uvicorn app.main:app --reload --port 8000
+
+# terminal 2 - frontend (http://localhost:5173)
+cd frontend
+npm install
+npm run dev
+```
+
+Serwer Vite przekazuje zapytania `/api` do backendu na porcie 8000.
+
+## Jak korzystać z programu
+
+Szczegółowa instrukcja, wraz z rozwiązywaniem problemów, jest w [USAGE.md](USAGE.md).
+W skrócie:
+
+1. **Pobierz dane** z
+   [Kaggle: Steam Games Dataset](https://www.kaggle.com/datasets/fronkongames/steam-games-dataset)
+   (`games.csv` i `games.json`).
+2. **Upload:** przeciągnij plik i kliknij **Generate & run ETL**.
+3. **ETL run:** obserwuj postęp. Po zakończeniu widać liczbę zapisanych wierszy, mapowanie
+   kolumn, wygenerowany kod i dziennik prób.
+4. **Dashboard:** przeglądaj wskaźniki, wykresy i tabelę gier. Kliknięcie wiersza pokazuje
+   historię ceny.
+5. **Warehouse:** zobacz schemat bazy z liczbą wierszy i uruchamiaj zapytania SQL.
+6. **Assistant:** pytaj o dane lub poproś o polecenie gry, np. "Lubię Wiedźmina 3 i fantasy,
+   budżet 100 dolarów, gram na Windowsie".
+7. **Clear database** (na stronie Dashboard) usuwa zaimportowane dane.
+
+Import **tego samego pliku innego dnia** dodaje nowy wiersz faktów dla każdej gry, bo
+hurtownia przechowuje historię cen. Aby zacząć od nowa, najpierw użyj **Clear database**.
+
+## Architektura
+
+```mermaid
+flowchart LR
+    plik["Plik CSV / JSON / XLSX"] --> wykrywanie["Wykrycie formatu<br/>i próbka wierszy"]
+    wykrywanie --> gemini["Gemini<br/>generuje run_etl()"]
+    gemini --> proces["Osobny proces<br/>limit 240 s"]
+    proces -- "błąd: do 3 prób" --> gemini
+    proces --> czyszczenie["Normalizacja dat,<br/>usunięcie niekompletnych gier"]
+    czyszczenie --> baza[("SQLite<br/>schemat gwiazdy")]
+    baza --> ui["Dashboard / Warehouse"]
+    baza --> asystent["Asystent"]
+```
+
+| Warstwa | Technologie |
+|---|---|
+| Backend | Python, FastAPI, pandas, SQLite |
+| Frontend | React, TypeScript, Vite, Recharts |
+| Model językowy | Google Gemini API (`gemini-3.5-flash-lite`) |
+| Uruchamianie | Docker lub skrypty `.bat` |
+
+```
+backend/app/
+  main.py               API i obsługa zadań ETL
+  format_detector.py    wykrywanie formatu pliku
+  data_loader.py        wczytywanie CSV / JSON / XLSX, naprawa nagłówka CSV
+  llm_etl_generator.py  prompt i komunikacja z Gemini
+  etl_runner.py         uruchamianie wygenerowanego kodu, ponawianie prób
+  db.py                 schemat bazy, migracje, czyszczenie danych
+  analytics_queries.py  zapytania dla dashboardu
+  sql_console.py        konsola SQL tylko do odczytu
+  pipeline_stats.py     porównanie formatów
+  quota_guard.py        dzienne limity wywołań modelu
+  api_key_store.py      klucz API ustawiany w aplikacji
+  chatbot/              asystent: agent.py (rozmowa), tools.py (narzędzia)
+backend/tests/          testy automatyczne
+frontend/src/           interfejs użytkownika
+```
 
 ## Model danych
 
-Schemat gwiazdy w SQLite: `dim_date`, `dim_platform`, `dim_game`, `dim_genre`
-(+ `bridge_game_genre`) jako wymiary, `fact_game` jako tabela faktów. DDL i seedy
-(`dim_date`, `dim_platform`) w [backend/app/db.py](backend/app/db.py).
+Schemat gwiazdy w SQLite, zdefiniowany w [backend/app/db.py](backend/app/db.py).
 
 ```mermaid
 erDiagram
@@ -30,6 +170,8 @@ erDiagram
         INT required_age
         DATE release_date
         VARCHAR estimated_owners
+        INT owners_min
+        INT owners_max
     }
     dim_date {
         INT date_sk PK
@@ -50,8 +192,8 @@ erDiagram
         VARCHAR genre_name UK
     }
     bridge_game_genre {
-        INT game_sk PK_FK
-        INT genre_sk PK_FK
+        INT game_sk PK, FK
+        INT genre_sk PK, FK
     }
     fact_game {
         INTEGER fact_sk PK
@@ -67,211 +209,238 @@ erDiagram
     }
 ```
 
-Ten sam diagram (plus statystyki liczby wierszy na żywo) jest też renderowany w
-aplikacji na stronie `Warehouse` — patrz niżej.
+| Tabela | Jeden wiersz to | Po `games.csv` | Po `games.json` |
+|---|---|---|---|
+| `dim_game` | gra | 117 432 | 130 530 |
+| `dim_genre` | gatunek | 33 | 33 |
+| `bridge_game_genre` | para gra + gatunek | 338 583 | 376 325 |
+| `fact_game` | gra w danym dniu importu | 117 432 | 130 530 |
+| `dim_platform` | kombinacja Windows / Mac / Linux | 8 | 8 |
+| `dim_date` | dzień (2015-2030) | 5 844 | 5 844 |
 
-## Uruchomienie — Docker (zalecane, jeden port, bez instalowania Pythona/Node)
+`dim_date` i `dim_platform` to stałe tabele słownikowe. Wypełnia je aplikacja przy starcie,
+a wygenerowany kod może je tylko odczytywać. **Clear database** ich nie usuwa.
 
-Wymaga tylko [Docker Desktop](https://www.docker.com/products/docker-desktop/). FastAPI
-serwuje zbudowany frontend (statyczne pliki z `npm run build`) i API pod `/api` — jeden
-proces, jeden port (`:8000`).
+Powielaniu danych zapobiega unikalny klucz `(game_sk, date_sk, platform_sk)` w `fact_game`,
+którego kolumny nie mogą być puste.
 
-```bash
-copy .env.example .env   # wpisz GEMINI_API_KEY z aistudio.google.com
-docker compose up --build
-```
+## Jak działa generowanie ETL
 
-Aplikacja pod http://localhost:8000.
+1. **Wczytanie pliku.** Aplikacja rozpoznaje format i ładuje dane do pandas. Plik `games.csv`
+   ma błąd w nagłówku (sklejone nazwy `Discount` i `DLC count`), który przesuwałby kolumny,
+   dlatego jest naprawiany przy wczytywaniu.
+2. **Prompt.** Do Gemini trafia format pliku, schemat bazy (DDL), zasady mapowania i mała
+   próbka danych (3-30 wierszy, zwykle do ok. 6000 znaków), a nie cały plik.
+3. **Wygenerowany kod.** Model zwraca funkcję `run_etl(df, conn)`.
+4. **Uruchomienie.** Kod działa w osobnym procesie z limitem 240 s i może importować tylko
+   wybrane biblioteki. Ogranicza to przypadkowe nadużycia, ale nie jest pełnym
+   zabezpieczeniem przed celowo złośliwym kodem.
+5. **Poprawki.** Przy błędzie zmiany są wycofywane, a treść błędu wraca do modelu (do 3 prób).
+   Po przekroczeniu czasu model dostaje inną wskazówkę: ma zmienić podejście na operacje
+   zbiorcze, a nie szukać błędu w kodzie.
+6. **Kontrola.** Import, który zmienił tabele słownikowe, jest odrzucany.
+7. **Czyszczenie.** Daty premier są zamieniane na format RRRR-MM-DD, a gry bez wymaganych
+   danych (w tym zbiorze: bez gatunku) są usuwane. Gdyby reguła miała usunąć wszystkie
+   wiersze, czyszczenie jest pomijane.
 
-### Jedno kliknięcie
-
-- Windows: dwuklik na [start.bat](start.bat) — odpala `docker compose up` w tle i sam
-  otwiera http://localhost:8000 w przeglądarce, gdy backend odpowie. **Jeśli Dockera nie
-  ma**, sam przełącza się na [start-local.bat](start-local.bat) (patrz niżej).
-- Mac/Linux: `./start.sh` (lub dwuklik, jeśli ustawione jako uruchamialne w Finderze).
-
-Oba skrypty zakładają, że Docker Desktop jest zainstalowany i uruchomiony oraz że `.env`
-z `GEMINI_API_KEY` istnieje w katalogu głównym repo (patrz wyżej). `docker-compose.yml`
-montuje `backend/data`, `backend/landing`, `backend/generated_etl` jako bind-mounty, więc
-warehouse.db i wygenerowany kod ETL lądują bezpośrednio w repo, nie tylko w kontenerze.
-
-## Uruchomienie — bez Dockera, jednym kliknięciem (Windows)
-
-Dwuklik na [start-local.bat](start-local.bat). Wymaga [Pythona 3.10+](https://www.python.org/downloads/)
-(z zaznaczonym "Add python.exe to PATH") i [Node.js LTS](https://nodejs.org/) (tylko do
-zbudowania frontendu). Skrypt:
-
-1. tworzy środowisko `.venv` w katalogu repo i instaluje `requirements.txt` (ponownie
-   tylko gdy plik się zmieni),
-2. buduje frontend (`npm install` + `npm run build`), gdy `frontend/dist` nie istnieje
-   albo jest starszy niż źródła,
-3. uruchamia backend na :8000 (który serwuje też zbudowany frontend) i otwiera przeglądarkę.
-
-Klucz API: `.env` w katalogu głównym albo `backend/.env` — albo wklejony w aplikacji
-(przycisk Settings). Zamknięcie okna konsoli zatrzymuje aplikację. Testy:
-[run-tests.bat](run-tests.bat).
-
-## Uruchomienie — bez Dockera (dev / dwa procesy)
-
-### Backend (FastAPI)
-
-```bash
-cd backend
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r ../requirements.txt
-copy ..\.env.example .env   # wpisz GEMINI_API_KEY z aistudio.google.com
-uvicorn app.main:app --reload --port 8000
-```
-
-Endpointy (wszystkie pod `/api`):
-- `POST /api/upload` — przyjmuje plik, wykrywa format (csv/json/xlsx), zwraca `file_id`
-- `POST /api/etl/run/{file_id}` — generuje kod ETL przez Gemini, wykonuje go w sandboxie
-  (do 3 prób z samopoprawianiem na błędach), zapisuje wygenerowany kod do `generated_etl/`
-- `GET /api/etl/status/{job_id}` — status/logi/kod danego uruchomienia
-- `GET /api/games` — zawartość hurtowni: `fact_game` spłaszczone z jego wymiarami
-  (nazwa gry, gatunki, platforma, cena, itd.), pod dashboard
-- `GET /api/analytics/dss` — reguły wspomagania decyzji: gry-kandydaci do przeceny
-  (dobrze oceniane, bez aktywnego rabatu, cena powyżej średniej) i gry-kandydaci do
-  korekty ceny (słabo oceniane, ta sama reszta warunków)
-- `GET /api/etl/format-comparison` — właściwe porównanie badawcze: jak LLM radzi sobie
-  z generowaniem ETL osobno dla CSV/JSON/XLSX (liczba prób, success rate, najczęstsze
-  błędy), agregowane z `generated_etl/` + historii jobów — widoczne też na stronie
-  `Upload`
-- `GET /api/schema` — metadane schematu gwiazdy (kolumny, klucze, liczba wierszy na żywo)
-- `POST /api/sql/query` — konsola SQL tylko do odczytu (SELECT/WITH/EXPLAIN), limit
-  500 wierszy i 20s na zapytanie — patrz [backend/app/sql_console.py](backend/app/sql_console.py)
-- `DELETE /api/warehouse` — czyści dane hurtowni (dim_game/dim_genre/bridge_game_genre/
-  fact_game), zostawia wymiary referencyjne (dim_date/dim_platform)
-- `GET /api/gemini-usage` — dzienny licznik wywołań Gemini vs. `GEMINI_DAILY_CALL_BUDGET`
-- `GET/POST/DELETE /api/settings/api-key` — klucz API do LLM ustawiany w aplikacji
-  (przycisk Settings) ma priorytet nad `GEMINI_API_KEY` z `.env`, bez restartu kontenera —
-  patrz [backend/app/api_key_store.py](backend/app/api_key_store.py); GET nigdy nie
-  zwraca surowego klucza, tylko źródło (`override`/`env`/`none`) i zamaskowany podgląd
-
-### Frontend (React + Vite + TS)
-
-Wymaga Node.js (nie jest zainstalowany w tym środowisku — zainstaluj lokalnie).
-
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-Dev server na `:5173` proxuje `/api` do backendu na `:8000` (patrz
-[frontend/vite.config.ts](frontend/vite.config.ts)) — backend musi wtedy działać osobno.
-
-Strony: `Upload` (drag&drop + wykryty format + porównanie formatów z dotychczasowych
-uruchomień), `PipelineRun` (wygenerowany kod + logi wykonania + podsumowanie mapowania
-pól od LLM), `Dashboard` (KPI, sygnały DSS, trend cen po roczniku, tabela z zawartością
-hurtowni — filtrowanie i sortowanie po kolumnach), `Warehouse` (diagram schematu
-gwiazdy z liczbą wierszy na żywo + konsola SQL tylko do odczytu z presetami, historią
-i eksportem CSV). W pasku nawigacji dodatkowo Settings (klucz API do LLM) i przełącznik
-trybu ciemnego.
-
-## Dane wejściowe
-
-- CSV + JSON: [Kaggle "Steam Games Dataset"](https://www.kaggle.com/datasets/fronkongames/steam-games-dataset)
-  (`games.csv`, `games.json` — ta sama treść w dwóch formatach).
-- XLSX: dokładany osobno (np. tabela kursów walut / słownik gatunków), eksport przez
-  `pandas.to_excel()`.
-
-Pobierz zbiór ręcznie z [kaggle.com/datasets/fronkongames/steam-games-dataset](https://www.kaggle.com/datasets/fronkongames/steam-games-dataset)
-i wgraj `games.csv` / `games.json` przez stronę Upload w aplikacji — każdy osobno,
-żeby porównać jak LLM radzi sobie z każdym formatem.
-
-**Uwaga na rozmiar.** Pełny zbiór to ~400 MB (CSV) / ~930 MB (JSON), realnie
-zweryfikowane ~139k gier w wariancie JSON. Wygenerowany kod wykonuje się w osobnym
-procesie (nie wątku — patrz niżej) z limitem 240s (`EXEC_TIMEOUT_SECONDS` w
-[backend/app/etl_runner.py](backend/app/etl_runner.py)), a kod od LLM nawet przy
-grupowaniu zapisów (`executemany`) zwykle robi kilka przebiegów w czystym Pythonie
-po każdym wierszu żeby sparsować/znormalizować wartości - to te przebiegi, nie same
-zapisy do bazy, dominują czas przy takiej skali. Przy pełnym pliku każda próba może
-mimo to skończyć się timeoutem, paląc dzienny limit zapytań do Gemini bez żadnego
-efektu. Do testów pipeline'u wytnij najpierw mniejszą próbkę wierszy (np.
-`head -300 games.csv > games_sample.csv` w PowerShell/bash, lub `df.head(300)` w
-pandas) i wgrywaj tę próbkę zamiast pełnego pliku.
-
-Wykonanie kodu ETL działa jako osobny proces (`multiprocessing`, spawn), nie wątek —
-przekroczenie limitu czasu faktycznie zabija proces (`process.terminate()`/`kill()`),
-zamiast zostawiać go działającym w tle. Ta sama klasa problemu (wątek + timeout, który
-nic realnie nie przerywa) została też znaleziona i naprawiona w konsoli SQL
-([backend/app/sql_console.py](backend/app/sql_console.py), przez `conn.interrupt()`).
-
-**Timeout != błąd logiczny.** Zaobserwowane na realnym przebiegu (pełny plik
-`games.json`, ~930 MB, ~139k gier): 3 próby pod rząd zakończyły się timeoutem, mimo
-że za każdym razem LLM generował inny, sensowny kod — bo domyślny prompt retry
-("napraw błąd") nie mówi modelowi, że problem jest w podejściu (pętla Python
-wiersz-po-wierszu), nie w konkretnym buggu. Gdy poprzedni błąd to `TimeoutError`,
-prompt retry jawnie prosi o wektoryzację i grupowanie zapisów (`executemany`
-zamiast pojedynczych `execute()` na wiersz) zamiast ogólnego "napraw błąd" — patrz
-`_build_prompt` w [backend/app/llm_etl_generator.py](backend/app/llm_etl_generator.py).
-Zweryfikowane na kolejnym realnym przebiegu tego samego ~139k-wierszowego pliku: kod
-po tej poprawce faktycznie grupował WSZYSTKIE zapisy do bazy przez `executemany`
-(widoczna poprawa) i mimo to nadal przekroczył limit - bo parsowanie/normalizacja
-wartości w czystym Pythonie (kilka przebiegów po wszystkich wierszach, zanim
-jakikolwiek zapis się wykona) zostaje głównym kosztem, nie same zapisy. Stąd
-podniesienie `EXEC_TIMEOUT_SECONDS` do 240s (patrz wyżej) - bezpieczne, bo
-przekroczenie limitu faktycznie zabija proces, nie zostawia go działającym w tle.
-Sampling wierszy (patrz wyżej) zostaje mimo to zalecany dla najszybszych testów.
-
-Pliki źródłowe wgrywa się przez `/upload`; nie są commitowane (`backend/landing/`
-zignorowane w git). Wygenerowany kod ETL per format w `backend/generated_etl/` JEST
-commitowany jako artefakt badawczy do porównania między formatami.
-
-**Czyszczenie niekompletnych wierszy.** Po udanym uruchomieniu ETL backend usuwa gry,
-którym brakuje któregoś zmapowanego pola (`remove_incomplete_games` w
-[backend/app/db.py](backend/app/db.py)) — to NIE dotyczy `discount_pct`/`peak_ccu`
-(pola live-service, których część statycznych eksportów Steam po prostu nigdy nie ma).
-Jeśli ta reguła usunęłaby 100% właśnie zaimportowanych wierszy, czyszczenie jest
-pomijane zamiast po cichu kasować cały import — to był realny bug znaleziony i
-naprawiony w trakcie tego projektu (zobacz `skipped_all_incomplete` w wyniku joba).
-
-## Testy
-
-Windows: dwuklik na [run-tests.bat](run-tests.bat) (po jednorazowym uruchomieniu
-`start-local.bat`). Ręcznie:
-
-```bash
-cd backend
-pip install -r ../requirements.txt   # zawiera pytest
-pytest
-```
-
-Pokrywają deterministyczne części niezależne od LLM/klucza API: wykrywanie formatu
-([backend/app/format_detector.py](backend/app/format_detector.py)), walidację
-konsoli SQL tylko-do-odczytu i jej faktyczne działanie timeoutu
-([backend/app/sql_console.py](backend/app/sql_console.py)), DDL/migrację schematu
-i regułę usuwania niekompletnych gier ([backend/app/db.py](backend/app/db.py)),
-reguły DSS ([backend/app/analytics_queries.py](backend/app/analytics_queries.py)),
-agregację porównania formatów ([backend/app/pipeline_stats.py](backend/app/pipeline_stats.py))
-oraz budowę promptu retry (w tym gałąź specjalnie dla timeoutu - patrz niżej) w
-[backend/app/llm_etl_generator.py](backend/app/llm_etl_generator.py). Nie wymagają
-`GEMINI_API_KEY` ani sieci — same wywołania Gemini (`generate_content`) celowo
-zostają poza zakresem testów jednostkowych (w testach retry/fallbacku i chatbota klient
-Gemini jest mockowany).
+Gdy model jest przeciążony, aplikacja ponawia zapytanie po 5, 15 i 30 sekundach, a potem
+przełącza się na model zapasowy. Dzienne limity wywołań chronią przed zużyciem puli API.
 
 ## Asystent (chatbot)
 
-Strona **Assistant** ([backend/app/chatbot/](backend/app/chatbot/)) to czat z Gemini
-(`gemini-3.5-flash-lite`, function calling), który wykonuje akcje na hurtowni zamiast
-użytkownika: rekomenduje gry (pyta o ulubione gry, gatunki, budżet, platformę), liczy
-statystyki i w razie potrzeby pisze własny SQL. Narzędzia modelu (`tools.py`):
-`recommend_games` (ranking: dolna granica przedziału Wilsona dla odsetka pozytywnych
-recenzji + popularność + podobieństwo gatunków do lubianych gier, ważone IDF),
-`aggregate_stats`, `search_games`, `get_game_details`, `get_database_overview`,
-`list_genres` i `run_sql`. Rekomendacje są hybrydowe: formuła
-wybiera 30 najlepszych gier z bazy, a Gemini ocenia, które naprawdę pasują do gustu
-(klimat, styl, rozgrywka), bo dane znają tylko ogólne gatunki. Ponadto Gemini
-proponuje gry z własnej wiedzy (parametr `ai_suggestions`), a kod sprawdza każdą z nich
-w bazie (istnienie, budżet, platforma, recenzje) i odrzuca niepasujące - w UI widać też
-odrzucone wraz z powodem. Rozmowę można zapisać jako PNG. Wszystko działa na połączeniu tylko do odczytu
-(`PRAGMA query_only`), a pod każdą odpowiedzią UI pokazuje wykonane narzędzia, SQL
-i tabele wyników. Osobny dzienny limit wywołań (`GEMINI_CHAT_DAILY_CALL_BUDGET`).
+Asystent korzysta z techniki *function calling*: Gemini rozumie pytanie i wybiera narzędzie,
+kod aplikacji wykonuje je na bazie, a model opisuje wynik.
 
-## Otwarte pytania
+| Narzędzie | Zastosowanie |
+|---|---|
+| `recommend_games` | polecanie gier |
+| `search_games`, `get_game_details` | wyszukiwanie i szczegóły gry |
+| `aggregate_stats` | statystyki według gatunku, roku, platformy, ceny lub wieku |
+| `get_database_overview`, `list_genres` | przegląd danych |
+| `run_sql` | własne zapytanie SQL modelu, gdy inne narzędzia nie wystarczą |
 
-- Analiza tylko kohort rocznikowych (`release_date`) czy realny time-series ze snapshotów
-  Steam Web API / IsThereAnyDeal (wymaga cyklicznego pobierania w czasie trwania projektu).
-- Porównanie Gemini vs inny model jako wzmocnienie części badawczej.
+**Jak powstaje rekomendacja:**
+
+1. Jeśli asystent wie za mało, pyta o ulubione gry, gatunki, budżet i platformę.
+2. Kod filtruje bazę (cena, platforma, gatunki, min. 20 recenzji).
+3. Kod ocenia gry: 50% podobieństwo gatunków, 35% jakość recenzji, 15% popularność. Bez
+   podanej ulubionej gry: 65% recenzje i 35% popularność. Jakość recenzji to dolna granica
+   przedziału Wilsona, więc 95% z 10 000 opinii wygrywa ze 100% z 3 opinii.
+4. Gemini ocenia 30 najlepszych gier i zostawia te, które naprawdę pasują stylem, klimatem
+   i rozgrywką. Same gatunki nie wystarczają: Wiedźmin 3 i Persona 5 mają w danych tylko "RPG".
+5. Gemini proponuje też gry z własnej wiedzy, a kod sprawdza każdą w bazie: czy istnieje,
+   mieści się w budżecie, działa na platformie i ma co najmniej 70% pozytywnych recenzji.
+6. Odpowiedź zawiera dwie listy: na podstawie danych oraz propozycje Gemini sprawdzone w bazie.
+
+Ceny, recenzje i linki zawsze pochodzą z bazy. Pod każdą odpowiedzią można rozwinąć listę
+wykonanych akcji z tabelami wyników, powodami odrzucenia gier i zapytaniem SQL, jeśli
+napisał je model. Asystent łączy się z bazą **tylko do odczytu**, więc nie może nic zmienić
+ani usunąć.
+
+## Dane wejściowe
+
+Zbiór [Steam Games Dataset](https://www.kaggle.com/datasets/fronkongames/steam-games-dataset)
+z serwisu Kaggle:
+
+| Plik | Rozmiar | Liczba gier | Bez gatunku (usuwane) |
+|---|---|---|---|
+| `games.csv` | ok. 400 MB | 125 855 | 8 423 |
+| `games.json` | ok. 930 MB | 138 964 | 8 434 |
+
+Wszystkie gry z CSV są też w JSON, który zawiera dodatkowo 13 109 gier. Plik XLSX trzeba
+przygotować samodzielnie, np. eksportując dane przez `pandas.DataFrame.to_excel()`.
+
+Pliki danych, baza, wygenerowany kod (`backend/generated_etl/`) i klucze API nie trafiają do
+repozytorium.
+
+## Ewaluacja
+
+### 1. Porównanie formatów
+
+**Metoda.** Wylosowaliśmy 5000 gier obecnych w obu plikach i zapisaliśmy je jako CSV
+(z oryginalnym błędem nagłówka), JSON i XLSX. Każdy format przeszedł 3 niezależne importy do
+pustej bazy, za każdym razem z nowo wygenerowanym kodem (`gemini-3.5-flash-lite`). Wynik
+porównaliśmy z plikiem źródłowym JSON: 14 pól każdej gry, w tym nazwę, cenę, recenzje, datę
+premiery, platformy i gatunki. 335 gier nie miało gatunku, więc oczekiwany wynik to 4665 gier.
+
+| | CSV | JSON | XLSX |
+|---|---|---|---|
+| Udane importy | 3 / 3 | 3 / 3 | 3 / 3 |
+| Średnia liczba prób | 1,0 | 1,33 | 1,0 |
+| Załadowane gry (oczekiwane 4665) | 4665 | 4665 | 4665 |
+| Gry z różnicą względem JSON | 2 | 0 | 2 |
+| Czas wykonania kodu | 5,2-6,1 s | 4,5-6,5 s | 4,8-5,9 s |
+| Czas całego importu | 12,6-14,6 s | 14,1-31,2 s | 18,0-28,4 s |
+
+- Dwie różnice w CSV i XLSX to nazwy gier, w których sam plik `games.csv` nie ma cudzysłowów
+  obecnych w JSON. Nie są to błędy wygenerowanego kodu.
+- Jedyna nieudana próba dotyczyła JSON: kod sprawdzał, czy wartość jest pusta, na polu
+  będącym listą (`The truth value of an array ... is ambiguous`). Model poprawił go w
+  drugiej próbie.
+
+### 2. Pełny zbiór danych
+
+| | CSV | JSON |
+|---|---|---|
+| Importy zakończone generowaniem kodu | 3 | 5 |
+| Udane | 3 | 5 |
+| Wymagające drugiej próby | 0 | 1 (niedozwolony import `sqlite3`) |
+| Gry w bazie | 117 432 | 130 530 |
+
+Dodatkowo 4 importy przerwało API Gemini, zanim powstał kod (3 razy przeciążenie modelu,
+raz limit zapytań). Po ostatnim imporcie JSON porównaliśmy wszystkie 130 530 gier z plikiem
+źródłowym w 12 polach (m.in. nazwa, cena, rabat, recenzje, czas gry, platformy) i nie
+znaleźliśmy żadnej różnicy.
+
+### 3. Dobór modelu
+
+| Model | Wynik |
+|---|---|
+| Llama 3.1 (lokalnie, Ollama) | Testowana z innymi promptami. Nie dawała działającego rozwiązania, dlatego z niej zrezygnowaliśmy. |
+| Gemini 3.6 Flash (API) | Często niedostępny z powodu przeciążenia (błąd 503), co przerywało importy. |
+| **Gemini 3.5 Flash-Lite (API)** | **Wybrany.** Wszystkie 9 importów z porównania formatów zakończyło się sukcesem. |
+
+Gemini przez API sprawdziło się lepiej niż model lokalny. Testy z Llamą miały charakter
+jakościowy: nie zapisywaliśmy ich liczbowych wyników, więc nie są bezpośrednio porównywalne
+z tabelami powyżej.
+
+### 4. Asystent
+
+Rekomendacje sprawdzaliśmy ręcznie na prawdziwych rozmowach i poprawialiśmy znalezione
+problemy:
+
+| Problem | Rozwiązanie | Wynik po zmianie |
+|---|---|---|
+| Dla Wiedźmina 3 polecana była Persona 5, bo obie gry mają tylko gatunek "RPG" | Gemini ocenia 30 najlepszych gier z rankingu | Persona w 0 z 5 odpowiedzi, Skyrim pierwszy na liście z bazy w 5 z 5 |
+| "Gram na Windowsie i Macu" wymagało gry działającej na obu systemach | Wystarczy jedna z podanych platform | Na liście wróciły gry dostępne tylko na Windowsie |
+| Model czasem nie przekazywał ulubionej gry do narzędzia | Pole wymagane w definicji narzędzia | Przekazana w 9 z 9 prób |
+| Bez preferencji użytkownika decydowała sama popularność | Domyślnie łączona ocena recenzji i popularności | Poprawnie w 10 z 10 prób |
+
+Próby zmiany danych przez asystenta, w tym zapytanie `WITH ... DELETE`, zostały zablokowane.
+
+### 5. Problemy znalezione podczas walidacji
+
+- **Podwajanie danych.** Puste klucze i dodatkowe wiersze w `dim_platform`, dopisane przez
+  wygenerowany kod, omijały unikalny klucz. Naprawione w schemacie bazy; istniejące bazy są
+  poprawiane przy starcie.
+- **Błędny nagłówek CSV.** Kolumny przesuwały się o jedną, więc cena zawierała rabat.
+- **Różne formaty dat.** Jeden z importów zapisał daty jako tekst, przez co wykres cen
+  według roku byłby pusty.
+- **Przekroczenia czasu** przy dużych plikach: pomogły operacje zbiorcze w prompcie i limit
+  zwiększony do 240 s.
+
+### 6. Wnioski
+
+- Gemini 3.5 Flash-Lite generuje poprawny kod ETL dla wszystkich trzech formatów. Najwięcej
+  kłopotu sprawia JSON, bo zawiera zagnieżdżone listy, ale model sam poprawia błędy.
+- Wygenerowany kod może działać bez błędów i mimo to zapisać złe dane. Potrzebne są reguły w
+  bazie i kontrola po stronie aplikacji, a nie sam prompt.
+- Najlepiej sprawdza się podział ról: fakty i liczby z bazy, rozumienie i ocena z modelu.
+
+**Ograniczenia ewaluacji:** mała liczba powtórzeń (3 na format), jeden główny model, jeden
+zbiór danych oraz ręczna ocena jakości rekomendacji.
+
+## Testy automatyczne
+
+129 testów w `backend/tests/`. Nie wymagają klucza API ani internetu, bo odpowiedzi Gemini są
+symulowane.
+
+- Windows: dwuklik na [run-tests.bat](run-tests.bat), po jednorazowym uruchomieniu
+  `start-local.bat`.
+- Ręcznie: `cd backend`, a następnie `pytest` w środowisku z zainstalowanym `requirements.txt`.
+
+Obejmują m.in. wykrywanie formatów, wczytywanie plików, schemat i migracje bazy, ochronę przed
+powielaniem danych, uruchamianie wygenerowanego kodu, konsolę SQL, analizy, ponawianie zapytań
+do modelu oraz narzędzia asystenta.
+
+## Konfiguracja
+
+Zmienne w pliku `.env` (szablon: [.env.example](.env.example)):
+
+| Zmienna | Domyślnie | Opis |
+|---|---|---|
+| `GEMINI_API_KEY` | brak | klucz API |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | model generujący kod ETL |
+| `GEMINI_FALLBACK_MODEL` | `gemini-3.1-flash-lite` | model zapasowy ETL |
+| `GEMINI_DAILY_CALL_BUDGET` | 200 | dzienny limit wywołań ETL |
+| `GEMINI_CHAT_MODEL` | `gemini-3.5-flash-lite` | model asystenta |
+| `GEMINI_CHAT_FALLBACK_MODEL` | `gemini-3.1-flash-lite` | model zapasowy asystenta |
+| `GEMINI_CHAT_DAILY_CALL_BUDGET` | 300 | dzienny limit wywołań asystenta |
+
+Klucz ustawiony w aplikacji (**Settings**) ma pierwszeństwo przed plikiem `.env`.
+
+## API
+
+Wszystkie ścieżki mają prefiks `/api`. Interaktywna dokumentacja:
+http://localhost:8000/docs.
+
+| Metoda i ścieżka | Opis |
+|---|---|
+| `POST /upload` | przyjmuje plik i wykrywa format |
+| `POST /etl/run/{file_id}` | uruchamia ETL (409, jeśli inny import trwa) |
+| `GET /etl/status/{job_id}` | status, dziennik prób i wygenerowany kod |
+| `GET /etl/format-comparison` | statystyki uruchomień według formatu |
+| `GET /games` | lista gier z filtrowaniem i sortowaniem |
+| `GET /games/{app_id}/history` | historia ceny gry |
+| `GET /analytics/summary` | wskaźniki dashboardu |
+| `GET /analytics/price-by-year` | ceny i rabaty według roku premiery |
+| `GET /analytics/dss` | gry do przeceny lub korekty ceny |
+| `GET /schema` | opis schematu i liczba wierszy |
+| `POST /sql/query` | zapytanie SQL tylko do odczytu (do 500 wierszy, 20 s) |
+| `DELETE /warehouse` | usuwa zaimportowane dane |
+| `POST /chat`, `GET /chat/status` | asystent |
+| `GET /gemini-usage` | wykorzystanie dziennych limitów |
+| `GET / POST / DELETE /settings/api-key` | klucz API; nigdy nie jest zwracany w całości |
+
+## Ograniczenia i dalszy rozwój
+
+- Zbiór danych jest jednorazowym zrzutem, więc prawdziwa historia cen wymagałaby cyklicznego
+  pobierania danych, np. ze Steam Web API.
+- Dane zawierają tylko ogólne gatunki, bez tagów i opisów gier, a obsługa Linuksa oznacza
+  wyłącznie oficjalną wersję (bez Protona).
+- Ceny pochodzą z pliku i mogą różnić się od aktualnych na Steam.
+- Tabela `dim_date` obejmuje lata 2015-2030.
+- Kolejny krok badawczy: porównanie Gemini z innymi modelami na tych samych promptach i
+  danych, z zapisem wyników liczbowych.
+
+Projekt udostępniany na licencji [GNU GPL v3](LICENSE).
